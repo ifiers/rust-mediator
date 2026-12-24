@@ -1,0 +1,111 @@
+use std::fmt;
+use std::time::Instant;
+
+use tracing::Instrument;
+
+use crate::{BoxFuture, Invalid, Request, RequestCx};
+
+/// 파이프라인 단계. 모든 Command·Query가 처리기에 닿기 전에 선언 순서대로(바깥 → 안) 거친다.
+///
+/// 요청 타입 `R`마다 구현한다. [`mediator!`](crate::mediator!)는 선언한 요청마다 단계가 그 요청을
+/// 처리하는지(`B: Behavior<R, Ctx, E>`) 컴파일 시점에 본다. 그래서 단계가 요청에 조건을 걸 수 있다.
+/// 예: 앱·라이브러리의 권한 단계가 `R: 자기 권한 트레이트`를 걸면 권한을 적지 않은 요청은
+/// 컴파일되지 않는다. `Ctx`·`E`는 앱의 요청 맥락·오류 타입.
+///
+/// 이 단계는 유스케이스 층이다: 프로토콜과 무관한 공통 관심사(검증, 권한, 트랜잭션, 추적·시간
+/// 측정)를 맡는다. 프로토콜의 머리글·프레임을 보는 일(상관 ID 주고받기, 자격 증명 읽기)은 전송
+/// 어댑터 쪽이 맡는다.
+///
+/// 미디에이터는 가장 바깥 단계까지 `Ok`로 끝난 뒤에만 이벤트를 발행한다. 그래서 커밋을 단계가 쥐는
+/// 앱(트랜잭션 단계가 처리기 뒤에 커밋하거나 되돌림)에서는 단계가 `Err`를 돌려주면 이벤트가 나가지
+/// 않고 저장도 없다. 처리기가 스스로 커밋하는 앱에서는 처리기 뒤 단계의 `Err`가 저장을 되돌리지
+/// 못한다: 그 단계가 실패로 답해도 커밋은 남고 이벤트만 나가지 않는다(남은 개수는 `warn`). 그런 앱은
+/// 처리기 뒤에 실패할 단계를 두지 않는다.
+pub trait Behavior<R: Request, Ctx, E>: Send + Sync + 'static {
+    /// 앞뒤로 할 일을 하고 `next.run(request)`로 다음 단계(마지막은 처리기)를 부른다.
+    /// 부르지 않고 `Err`를 돌려주면 처리기에 닿지 않는다.
+    fn around<'a>(
+        &'a self,
+        request: R,
+        cx: &'a RequestCx<Ctx>,
+        next: Next<'a, R, E>,
+    ) -> BoxFuture<'a, Result<R::Output, E>>;
+}
+
+type NextFn<'a, R, E> =
+    Box<dyn FnOnce(R) -> BoxFuture<'a, Result<<R as Request>::Output, E>> + Send + 'a>;
+
+/// 파이프라인의 나머지(다음 단계들과 처리기).
+pub struct Next<'a, R: Request, E> {
+    run: NextFn<'a, R, E>,
+}
+
+impl<'a, R: Request, E> Next<'a, R, E> {
+    /// 미디에이터 매크로와 시험이 만든다.
+    pub fn new(run: impl FnOnce(R) -> BoxFuture<'a, Result<R::Output, E>> + Send + 'a) -> Self {
+        Self { run: Box::new(run) }
+    }
+
+    /// 다음 단계를 부른다.
+    pub fn run(self, request: R) -> BoxFuture<'a, Result<R::Output, E>> {
+        (self.run)(request)
+    }
+}
+
+/// [`Request::validate`]를 처리기보다 먼저 부른다.
+#[derive(Debug, Default)]
+pub struct ValidateBehavior;
+
+impl<R, Ctx, E> Behavior<R, Ctx, E> for ValidateBehavior
+where
+    R: Request,
+    Ctx: Sync,
+    E: From<Invalid> + Send + 'static,
+{
+    fn around<'a>(
+        &'a self,
+        request: R,
+        _cx: &'a RequestCx<Ctx>,
+        next: Next<'a, R, E>,
+    ) -> BoxFuture<'a, Result<R::Output, E>> {
+        Box::pin(async move {
+            request.validate()?;
+            next.run(request).await
+        })
+    }
+}
+
+/// 요청마다 `request` 스팬을 열고 걸린 시간과 결과를 기록한다. 요청 내용과 맥락은 남기지 않는다
+/// (맥락은 앱 것이라 무엇이 비밀인지 커널이 모른다). 상관 ID는 바깥 미들웨어의 스팬에 있다.
+/// 이벤트 배달은 파이프라인 밖이라 걸린 시간에 들지 않는다.
+#[derive(Debug, Default)]
+pub struct TracingBehavior;
+
+impl<R, Ctx, E> Behavior<R, Ctx, E> for TracingBehavior
+where
+    R: Request,
+    Ctx: Sync,
+    E: fmt::Display + Send + 'static,
+{
+    fn around<'a>(
+        &'a self,
+        request: R,
+        cx: &'a RequestCx<Ctx>,
+        next: Next<'a, R, E>,
+    ) -> BoxFuture<'a, Result<R::Output, E>> {
+        let span = tracing::info_span!("request", name = cx.name(), kind = cx.kind().as_str(),);
+        Box::pin(
+            async move {
+                let started = Instant::now();
+                let result = next.run(request).await;
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match &result {
+                    Ok(_) => tracing::info!(elapsed_us, "request ok"),
+                    Err(error) => tracing::warn!(elapsed_us, %error, "request failed"),
+                }
+                result
+            }
+            .instrument(span),
+        )
+    }
+}

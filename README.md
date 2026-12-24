@@ -1,1 +1,214 @@
-# rust-mediator
+# mediator
+
+앱의 유스케이스를 Command(상태를 바꿈), Query(읽기만), Event(커밋된 일 알림)로 나누고, 요청을 처리기에 잇는 Rust 라이브러리다.
+
+- **컴파일 시점 연결**: `mediator!` 선언에 요청과 처리기를 적는다. 선언하지 않은 요청을 보내거나 처리기를 컨테이너에 등록하지 않으면 컴파일되지 않는다.
+- **파이프라인**: 검증, 추적, 권한처럼 모든 요청에 걸리는 일을 단계로 끼운다.
+- **커밋 뒤 발행**: Command가 낸 이벤트는 파이프라인이 모두 성공한 뒤에만 넘어간다. 트랜잭셔널 아웃박스 모드도 있다.
+- **런타임 없음**: tokio 같은 비동기 런타임에 기대지 않는다. 바깥 의존은 `tracing` 하나다.
+
+요청 맥락(신원, 상관 ID)과 오류의 타입은 앱이 정한다. 전송과 저장소도 모른다.
+
+## 설치
+
+crates.io에는 없다. git 태그로 받는다. crates.io의 `mediator`는 다른 crate다.
+
+```toml
+[dependencies]
+mediator = { git = "https://github.com/ifiers/rust-mediator", tag = "v0.1.0" }
+```
+
+Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리키는 커밋이 고정된다.
+
+## 예
+
+장바구니에 물건을 담고, 담았다는 이벤트를 처리기에 배달한다. 실행기는 무엇이든 되고 여기서는 `pollster`를 쓴다.
+
+```rust
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use mediator::{
+    BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx, Fanout,
+    HandleCommand, Invalid, On, Publish, Request, RequestCx, TracingBehavior, ValidateBehavior,
+};
+
+// 요청과 이벤트
+struct AddItem {
+    name: String,
+}
+
+impl Request for AddItem {
+    type Output = usize;
+    const NAME: &'static str = "cart.add_item";
+
+    fn validate(&self) -> Result<(), Invalid> {
+        if self.name.is_empty() {
+            return Err(Invalid("name is empty".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Command for AddItem {
+    type Event = ItemAdded;
+}
+
+struct ItemAdded {
+    name: String,
+}
+
+// 앱의 오류
+#[derive(Debug)]
+enum AppError {
+    Invalid(String),
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => write!(f, "invalid request: {why}"),
+        }
+    }
+}
+
+impl From<Invalid> for AppError {
+    fn from(Invalid(why): Invalid) -> Self {
+        Self::Invalid(why)
+    }
+}
+
+// 처리기
+#[derive(Default)]
+struct AddItemHandler {
+    items: Mutex<Vec<String>>,
+}
+
+impl HandleCommand<AddItem, (), AppError> for AddItemHandler {
+    fn handle<'a>(
+        &'a self,
+        command: AddItem,
+        _cx: &'a RequestCx<()>,
+    ) -> BoxFuture<'a, CommandResult<AddItem, AppError>> {
+        Box::pin(async move {
+            let mut items = self.items.lock().unwrap();
+            items.push(command.name.clone()); // 실제 앱에서는 여기서 커밋한다
+            let event = ItemAdded { name: command.name };
+            Ok(Committed::new(items.len(), vec![event]))
+        })
+    }
+}
+
+struct PrintItem;
+
+impl On<ItemAdded, (), AppError> for PrintItem {
+    fn on<'a>(
+        &'a self,
+        event: &'a ItemAdded,
+        cx: &'a EventCx<()>,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            println!("{} added by {}", event.name, cx.cause());
+            Ok(())
+        })
+    }
+}
+
+// 발행 포트: 큐에 넣고 바로 돌아온다
+#[derive(Default)]
+struct Queue(Mutex<Vec<Envelope<ItemAdded, ()>>>);
+
+impl Publish<ItemAdded, ()> for Queue {
+    fn publish(&self, events: Vec<Envelope<ItemAdded, ()>>) {
+        self.0.lock().unwrap().extend(events);
+    }
+}
+
+// 조립
+mediator::container! {
+    struct Container {
+        tracing: TracingBehavior,
+        validate: ValidateBehavior,
+        add_item: AddItemHandler,
+        print_item: PrintItem,
+        events: dyn Publish<ItemAdded, ()>,
+    }
+}
+
+mediator::mediator! {
+    mediator App for Container;
+    context ();
+    error AppError;
+    pipeline [TracingBehavior, ValidateBehavior];
+    command AddItem => AddItemHandler;
+    event ItemAdded => [PrintItem];
+}
+
+fn main() {
+    let queue = Arc::new(Queue::default());
+    let container = Arc::new(Container {
+        tracing: Arc::new(TracingBehavior),
+        validate: Arc::new(ValidateBehavior),
+        add_item: Arc::new(AddItemHandler::default()),
+        print_item: Arc::new(PrintItem),
+        events: queue.clone(),
+    });
+    let app = App::new(container.clone(), ());
+
+    pollster::block_on(async {
+        let count = app.dispatch(AddItem { name: "tea".into() }).await;
+        println!("items: {}", count.unwrap());
+
+        let refused = app
+            .dispatch(AddItem {
+                name: String::new(),
+            })
+            .await;
+        println!("{}", refused.unwrap_err());
+
+        // 배달: 실제 앱에서는 요청과 따로 도는 작업이 한다
+        let events = std::mem::take(&mut *queue.0.lock().unwrap());
+        for envelope in &events {
+            let delivery = container.fanout(envelope).await;
+            assert!(delivery.is_complete());
+        }
+    });
+}
+```
+
+```text
+items: 1
+invalid request: name is empty
+tea added by cart.add_item
+```
+
+## 앱이 맡는 것
+
+- **배달**: 발행 포트(`Publish`) 구현과, 큐에서 꺼내 `Fanout::fanout`을 부르는 작업. 이 라이브러리는 런타임을 모르므로 작업을 띄우지 않는다.
+- **취소**: 요청의 미래값이 커밋 뒤에 버려지면 이벤트가 발행되지 않는다(`warn`은 남는다). 클라이언트가 끊길 수 있는 앱은 Command를 따로 띄운 task에서 돌린다.
+- **잃으면 안 되는 이벤트**: 프로세스가 커밋 직후 죽어도 배달해야 하면 `events outbox;` 모드를 쓴다. 이벤트를 커밋과 같은 트랜잭션에 쓰고 `relay_outbox`로 배달한다(최소 한 번).
+
+까닭은 [ADR 0002](docs/adr/0002-hand-rolled-compile-time-mediator.md)에 있다. 이 버전에서 알려진 문제는 [CHANGELOG](CHANGELOG.md)에 있다.
+
+## 버전 규칙
+
+- [Cargo SemVer 호환 지침](https://doc.rust-lang.org/cargo/reference/semver.html)을 따른다. 1.0 전에는 깨는 변경이 MINOR, 나머지가 PATCH다.
+- 공개된 이름과 시그니처뿐 아니라 `mediator!`의 문법과 기록 줄도 계약으로 본다.
+- `rust-version`이나 `[dependencies]`를 바꾸면 새 버전을 낸다. 시험에만 쓰는 의존(`[dev-dependencies]`)은 아니다.
+- 태그는 `v<MAJOR>.<MINOR>.<PATCH>`다. main에 병합한 뒤에만 달고, 단 태그는 옮기거나 지우지 않는다. 틀렸으면 다음 버전을 낸다.
+- 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 적고, 깨는 변경에는 옮기는 법을 적는다.
+
+내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) CHANGELOG를 쓴 PR을 병합 → main에서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 태그를 달고 push.
+
+## 개발
+
+Rust는 [rustup](https://rustup.rs)으로 깐다. 버전은 `rust-toolchain.toml`이 정한다.
+
+```console
+# Windows
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
+# Linux, macOS (PowerShell 7)
+pwsh scripts/check.ps1
+```
+
+버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
