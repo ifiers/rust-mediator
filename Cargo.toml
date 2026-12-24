@@ -1,0 +1,32 @@
+[package]
+name = "mediator"
+description = "응용 계층 공유 커널: Command·Query·Event 모양, 처리기 트레이트, 미디에이터 매크로, 컴파일 시점 DI(Provide)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# 응용 계층의 공유 커널이라는 표시. tests/architecture.rs가 본다.
+[package.metadata.architecture]
+layer = "application"
+kernel = true
+
+# 이 crate가 스스로 작업 공간의 뿌리다. 다른 작업 공간의 폴더 안에 클론해도 빌드된다.
+[workspace]
+
+[dependencies]
+tracing = "0.1.44"
+
+[dev-dependencies]
+pollster = "1.0.3"
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unwrap_used = "warn"

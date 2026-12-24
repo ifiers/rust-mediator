@@ -1,0 +1,226 @@
+//! 커밋된 도메인 이벤트의 모양과, 발행 → 배달의 포트.
+//!
+//! - [`Publish`]: 미디에이터(또는 커밋 단위)가 커밋된 이벤트를 넘기는 곳. 기다리지 않는다.
+//! - [`Fanout`]: 이벤트 하나를 선언된 처리기 모두에게. [`mediator!`](crate::mediator!)가 펼친다.
+//! - [`Outbox`] + [`relay_outbox`]: 커밋과 같은 단위에 쓴 이벤트를 꺼내 배달(최소 한 번).
+//!
+//! 배달 작업(큐에서 꺼내 `Fanout`을 부르는 task)은 런타임이 필요해 조립 층에 둔다.
+
+use std::fmt;
+use std::sync::{Mutex, PoisonError};
+
+use crate::BoxFuture;
+
+/// 이미 커밋된 일을 알리는 도메인 이벤트. 처리기는 0개 이상.
+///
+/// `Send + Sync + 'static`인 모든 타입이 이벤트가 될 수 있다(일괄 구현). 도메인 이벤트 타입은
+/// 도메인 크레이트에 있고 도메인은 이 크레이트를 모르므로, 표시 트레이트를 따로 구현하게 하면
+/// 고아 규칙에 걸린다. 이벤트로 쓴다는 선언은 [`mediator!`](crate::mediator!)의 `event` 줄이다.
+pub trait Event: Send + Sync + 'static {}
+
+impl<T: Send + Sync + 'static> Event for T {}
+
+/// 이벤트가 없는 Command의 이벤트 타입. 값이 없는 enum이라 `Vec<NoEvents>`는 늘 비어 있다.
+///
+/// `events outbox;` 모드 미디에이터는 모든 Command가 이것을 쓰도록 컴파일 시점에 검사한다.
+/// 그 앱은 커밋 단위(아웃박스 행, 액터 틱)가 이벤트를 넘기므로 미디에이터와 이중 발행할 수 없다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoEvents {}
+
+/// 이벤트를 일으킨 맥락: 그 요청의 맥락(앱 타입)과 요청 이름.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventCx<Ctx> {
+    context: Ctx,
+    cause: &'static str,
+}
+
+impl<Ctx> EventCx<Ctx> {
+    /// 미디에이터·커밋 단위·시험이 만든다.
+    pub fn new(context: Ctx, cause: &'static str) -> Self {
+        Self { context, cause }
+    }
+
+    /// 이벤트를 일으킨 요청의 맥락. 이어지는 흐름이 이것을 보고 하위 요청의 맥락을 만든다.
+    pub fn context(&self) -> &Ctx {
+        &self.context
+    }
+
+    /// 이벤트를 일으킨 요청 이름([`Request::NAME`](crate::Request::NAME)).
+    pub fn cause(&self) -> &'static str {
+        self.cause
+    }
+}
+
+/// 발행·배달 단위: 이벤트와 그 맥락.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope<E, Ctx> {
+    /// 커밋된 이벤트.
+    pub event: E,
+    /// 일으킨 맥락.
+    pub cx: EventCx<Ctx>,
+}
+
+impl<E, Ctx> Envelope<E, Ctx> {
+    /// 이벤트를 맥락과 함께 싼다.
+    pub fn new(event: E, cx: EventCx<Ctx>) -> Self {
+        Self { event, cx }
+    }
+}
+
+/// 도메인 이벤트 처리기. `Ctx`·`Err`는 앱의 요청 맥락·오류 타입.
+pub trait On<E: Event, Ctx, Err>: Send + Sync + 'static {
+    /// 이미 커밋된 일에 반응한다. 실패는 기록만 되고 Command의 답을 바꾸지 않는다.
+    /// 같은 이벤트가 두 번 올 수 있다고 보고(아웃박스는 최소 한 번) 판·순번으로 멱등하게 쓴다.
+    fn on<'a>(&'a self, event: &'a E, cx: &'a EventCx<Ctx>) -> BoxFuture<'a, Result<(), Err>>;
+}
+
+/// 커밋된 이벤트를 배달 쪽으로 넘기는 포트.
+///
+/// 미디에이터가 파이프라인이 `Ok`로 끝난 뒤 부른다(`events after_commit;` 모드). 아웃박스 모드
+/// 앱은 커밋 단위(액터 등)가 커밋 뒤에 부른다. `await`가 없다: 넘기는 길에 미래값이 버려질 틈을
+/// 두지 않기 위해서다. 구현은 큐에 넣고 바로 돌아온다.
+pub trait Publish<E: Event, Ctx>: Send + Sync {
+    /// 이벤트를 순서대로 넘긴다.
+    fn publish(&self, events: Vec<Envelope<E, Ctx>>);
+}
+
+/// 이벤트 하나를 선언된 처리기 모두에게 차례로 보낸다. [`mediator!`](crate::mediator!)가
+/// `event` 줄마다 컨테이너에 구현을 펼친다. 직접 구현하지 않는다.
+pub trait Fanout<E: Event, Ctx>: Send + Sync {
+    /// 처리기 하나가 실패해도 다음 처리기로 간다(실패는 기록). 실패한 처리기는 결과에 남는다.
+    fn fanout<'a>(&'a self, envelope: &'a Envelope<E, Ctx>) -> BoxFuture<'a, Delivery>;
+}
+
+/// 이벤트 하나를 처리기들에 보낸 결과: 실패한 처리기의 이름.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Delivery {
+    failed: Vec<&'static str>,
+}
+
+impl Delivery {
+    /// 모든 처리기가 `Ok`였나.
+    pub fn is_complete(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// 실패한 처리기(타입 이름), 부른 차례대로.
+    pub fn failed(&self) -> &[&'static str] {
+        &self.failed
+    }
+
+    #[doc(hidden)]
+    pub fn record_failure(&mut self, handler: &'static str) {
+        self.failed.push(handler);
+    }
+}
+
+/// 아웃박스에서 꺼낸 한 줄: 순번과 봉투.
+pub type OutboxRow<E, Ctx> = (u64, Envelope<E, Ctx>);
+
+/// [`Outbox::pending`]의 반환 타입: 꺼낸 줄들, 또는 저장소 오류.
+pub type PendingRows<'a, E, Ctx, Err> = BoxFuture<'a, Result<Vec<OutboxRow<E, Ctx>>, Err>>;
+
+/// 커밋과 같은 단위(트랜잭션)에 쓴 이벤트를 배달 쪽이 꺼내 가는 포트(트랜잭셔널 아웃박스).
+pub trait Outbox<E: Event, Ctx>: Send + Sync {
+    /// 저장소 오류.
+    type Error: fmt::Display + Send;
+
+    /// 아직 배달 표시를 하지 않은 이벤트를 순번 차례로 `max`개까지.
+    fn pending(&self, max: usize) -> PendingRows<'_, E, Ctx, Self::Error>;
+
+    /// 순번 `up_to`까지 배달했다고 표시한다.
+    fn mark_delivered(&self, up_to: u64) -> BoxFuture<'_, Result<(), Self::Error>>;
+}
+
+/// 아웃박스에서 한 묶음을 꺼내 차례로 배달하고 표시한다. 모든 처리기가 받은 이벤트 개수를 돌려준다.
+///
+/// 처리기 하나라도 실패한 이벤트에서 멈추고, 그 앞까지만 표시한다. 실패한 이벤트부터 다음 부름에서
+/// 다시 간다(이미 받은 처리기도 다시 받으므로 처리기는 멱등하게 쓴다). 늘 실패하는 이벤트는 뒤를 막으니,
+/// 처리기는 다시 해도 안 될 실패(모양이 틀린 이벤트)를 기록하고 `Ok`로 넘긴다.
+/// 배달과 표시 사이에 프로세스가 죽으면 그 묶음은 다음에 다시 배달된다(최소 한 번).
+/// 런타임을 모르므로, 조립 층의 배달 작업이 주기·깨움에 맞춰 부른다.
+pub async fn relay_outbox<E, Ctx, O, F>(
+    outbox: &O,
+    fanout: &F,
+    max: usize,
+) -> Result<usize, O::Error>
+where
+    E: Event,
+    O: Outbox<E, Ctx> + ?Sized,
+    F: Fanout<E, Ctx> + ?Sized,
+{
+    let pending = outbox.pending(max).await?;
+    let mut delivered = 0;
+    let mut up_to = None;
+    for (seq, envelope) in &pending {
+        let delivery = fanout.fanout(envelope).await;
+        if !delivery.is_complete() {
+            tracing::warn!(
+                seq,
+                cause = envelope.cx.cause(),
+                failed = ?delivery.failed(),
+                "event left pending; the next relay retries it"
+            );
+            break;
+        }
+        up_to = Some(*seq);
+        delivered += 1;
+    }
+    if let Some(up_to) = up_to {
+        outbox.mark_delivered(up_to).await?;
+    }
+    Ok(delivered)
+}
+
+/// 처리기가 커밋하고 돌려준 이벤트를 파이프라인이 끝날 때까지 잡아 두는 자리. 미디에이터 매크로만 쓴다.
+///
+/// 파이프라인이 끝나기 전에 미래값이 버려지거나 파이프라인이 `Err`로 끝나 넘기지 못하면, 버린 이벤트
+/// 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
+#[doc(hidden)]
+pub struct Held<E> {
+    request: &'static str,
+    events: Mutex<Option<Vec<E>>>,
+}
+
+impl<E> Held<E> {
+    #[doc(hidden)]
+    pub fn new(request: &'static str) -> Self {
+        Self {
+            request,
+            events: Mutex::new(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn hold(&self, events: Vec<E>) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    #[doc(hidden)]
+    pub fn take(&self) -> Vec<E> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+impl<E> Drop for Held<E> {
+    fn drop(&mut self) {
+        let left = self
+            .events
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map_or(0, |events| events.len());
+        if left > 0 {
+            tracing::warn!(
+                request = self.request,
+                dropped = left,
+                "committed events were not published: the request did not finish its pipeline"
+            );
+        }
+    }
+}
