@@ -15,7 +15,7 @@ PR 전에 통과시킨다. Linux와 macOS에서는 `pwsh scripts/check.ps1`이�
 ## 지켜야 하는 것
 
 - **공개 API가 계약이다.** 공개된 이름·시그니처·동작(`mediator!` 문법, 기록 줄 포함)을 바꾸면 README의 버전 규칙대로 버전을 올리고 `CHANGELOG.md`에 적는다. 깨는 변경은 옮기는 법도 적는다.
-- **전송·도메인·런타임을 모른다.** 구조 검사 `tests/architecture.rs`가 막는다: 정상 의존은 `tracing`뿐이고, 의존 나무에 전송·DB·직렬화 형식 crate가 없고, 시험에도 비동기 런타임이 없다.
+- **전송·도메인·런타임을 모른다.** 구조 검사 `tests/architecture.rs`가 막는다: 정상 의존은 `di`와 `tracing`뿐이고, 의존 나무에 전송·DB·직렬화 형식 crate가 없고, 시험에도 비동기 런타임이 없다.
 - **`[package.metadata.architecture]` 표시를 지우거나 바꾸지 않는다.** crate의 층을 알리는 표시이고, 구조 검사가 값을 본다.
 - **태그**는 `v<버전>`이다(예: `v0.1.0`). `scripts/check-version.ps1 -Tag <태그>`가 `Cargo.toml`의 버전과 같은지 본다. main 병합 뒤에만 달고, 단 태그는 옮기지 않는다. 태그를 달라는 지시가 있을 때만 단다.
 - 의존을 바꾸면 `Cargo.lock`을 함께 커밋한다.

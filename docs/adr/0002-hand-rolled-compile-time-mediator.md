@@ -20,7 +20,7 @@
 
 ## 결정
 
-크레이트 `mediator`를 직접 짠다(바깥 의존은 `tracing` 하나, 런타임 없음). 아래에서 "커널"은 이 크레이트, "조립 층"은 앱에서 처리기와 어댑터를 잇는 곳이다.
+크레이트 `mediator`를 직접 짠다(바깥 의존은 `tracing`과 컴파일 시점 DI crate `di`, 런타임 없음). 아래에서 "커널"은 이 크레이트, "조립 층"은 앱에서 처리기와 어댑터를 잇는 곳이다.
 
 1. **모양**: `Request`(답 `Output`, 이름 `NAME`, 모양 검사 `validate() -> Result<(), Invalid>`) 위에 `Command`(연관 타입 `Event`)와 `Query`. 처리기는 `HandleCommand<C, Ctx, E>`·`HandleQuery<Q, Ctx, E>`·`On<Ev, Ctx, E>`. `Ctx`(앱의 요청 맥락)와 `E`(앱의 오류)에 커널 기본값이 없다. 처리기는 `impl<Ctx, E: From<자기 오류>> HandleCommand<C, Ctx, E> for ..`처럼 앱의 맥락과 오류를 모른 채 쓸 수 있다. 부르는 쪽은 `Dispatch<R>`(연관 타입 `Error`)만 안다.
 2. **선언**: 조립 지점에서 `mediator!` 한 번. 머리 줄(`pub mediator AppMediator for Container;`) 뒤의 줄은 순서가 자유다: `context <타입>;`, `error <타입>;`(둘 다 반드시), `events after_commit;` 또는 `events outbox;`(없으면 `after_commit`), `pipeline [..];`, `command X => H;`, `query Y => H;`, `event E => [H1, H2];`. 매크로가 요청마다 `impl Dispatch<R> for AppMediator`, 이벤트마다 `impl Fanout<E, Ctx> for Container`를 펼친다. `AppMediator::new`는 선언한 모듈 밖에서 부를 수 없다.

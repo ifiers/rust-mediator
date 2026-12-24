@@ -7,7 +7,7 @@
 //! - 발행·배달: [`Publish`], [`Fanout`], [`Envelope`], [`EventCx`], [`Outbox`], [`relay_outbox`]
 //! - 요청 맥락·오류: 앱이 `mediator!`의 `context`·`error` 줄로 정한다. 커널은 실어 나르기만 하고,
 //!   신원·권한·오류 종류를 모른다. 커널이 아는 거절은 모양 검사의 [`Invalid`] 하나.
-//! - 조립 지점 매크로: [`container!`], [`mediator!`]
+//! - 조립 지점 매크로: [`container!`](`di` crate의 것을 다시 내보낸다), [`mediator!`]
 //!
 //! 이 크레이트는 비동기 런타임(tokio 등)에 기대지 않는다. 미래값은 [`BoxFuture`]로 돌려주므로
 //! 처리기를 아무 실행기로나 돌릴 수 있다(시험은 `pollster::block_on`). 배달 작업(task)은 조립 층이 만든다.
@@ -16,11 +16,12 @@ mod behavior;
 mod error;
 mod events;
 mod macros;
-mod provide;
 mod request;
 
 use std::future::Future;
 use std::pin::Pin;
+
+pub use di::container;
 
 pub use behavior::{Behavior, Next, TracingBehavior, ValidateBehavior};
 pub use error::Invalid;
@@ -42,10 +43,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 매크로가 펼친 코드가 쓰는 경로. 직접 쓰지 않는다.
 #[doc(hidden)]
 pub mod __private {
+    pub use di::Provide;
     pub use std::any::type_name;
     pub use std::sync::Arc;
     pub use tracing;
 
     pub use crate::events::Held;
-    pub use crate::provide::Provide;
 }
