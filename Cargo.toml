@@ -1,6 +1,6 @@
 [package]
 name = "mediator"
-description = "응용 계층 공유 커널: Command·Query·Event 모양, 처리기 트레이트, 미디에이터 매크로, 컴파일 시점 DI(Provide)"
+description = "응용 계층 공유 커널: Command·Query·Event 모양, 처리기 트레이트, 미디에이터 매크로"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -15,6 +15,7 @@ kernel = true
 [workspace]
 
 [dependencies]
+di = { git = "https://github.com/ifiers/rust-di", rev = "53248e9d1f318c4459c49a0c4fe29178e0ae95a9" }
 tracing = "0.1.44"
 
 [dev-dependencies]

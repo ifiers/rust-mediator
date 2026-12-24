@@ -1,46 +1,7 @@
-//! 조립 지점(composition root)에서 한 번씩 쓰는 선언 매크로 둘.
+//! 조립 지점(composition root)에서 쓰는 선언 매크로 [`mediator!`](crate::mediator!): 요청 → 처리기,
+//! 이벤트 → 처리기들의 표에서 미디에이터를 펼친다. 처리기는 `di` crate의 컨테이너에서 꺼낸다.
 //!
-//! - [`container!`](crate::container!): 컨테이너 구조체(비공개 필드)와 필드마다 꺼내기 impl을 펼친다.
-//! - [`mediator!`](crate::mediator!): 요청 → 처리기, 이벤트 → 처리기들의 표에서 미디에이터를 펼친다.
-//!
-//! 둘 다 `macro_rules!`다. 오류가 펼친 코드 안을 가리키면 `cargo expand`(별도 설치)로 펼친 모양을 본다.
-
-/// 컨테이너 구조체를 선언한다. 필드는 `Arc<타입>`이고 비공개라 선언한 모듈 밖에서 꺼낼 수 없다.
-///
-/// ```ignore
-/// mediator::container! {
-///     struct Container {
-///         adjust_stock: AdjustStockHandler,      // 필드 타입은 Arc<AdjustStockHandler>
-///         items: dyn ItemRepository,             // 필드 타입은 Arc<dyn ItemRepository>
-///     }
-/// }
-/// ```
-///
-/// 미디에이터가 처리기·단계·발행 포트를 꺼낼 수 있게 필드마다 숨긴 꺼내기 트레이트를 구현한다.
-/// 같은 타입을 두 번 적으면 impl이 겹쳐 컴파일 오류다. 처리기·어댑터는 꺼내기 트레이트를 쓰지
-/// 않는다(생성자로 포트를 받는다).
-#[macro_export]
-macro_rules! container {
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident {
-            $( $(#[$field_meta:meta])* $field:ident : $service:ty ),* $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $name {
-            $( $(#[$field_meta])* $field: $crate::__private::Arc<$service>, )*
-        }
-
-        $(
-            impl $crate::__private::Provide<$service> for $name {
-                fn provide(&self) -> $crate::__private::Arc<$service> {
-                    $crate::__private::Arc::clone(&self.$field)
-                }
-            }
-        )*
-    };
-}
+//! `macro_rules!`다. 오류가 펼친 코드 안을 가리키면 `cargo expand`(별도 설치)로 펼친 모양을 본다.
 
 /// 미디에이터를 선언한다. 선언 줄이 곧 유스케이스 목차다.
 ///

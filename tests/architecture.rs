@@ -20,7 +20,7 @@ fn marks() -> Value {
 }
 
 /// 커널이 직접 쓸 수 있는 바깥 crate.
-const ALLOWED_IN_KERNEL: &[&str] = &["tracing"];
+const ALLOWED_IN_KERNEL: &[&str] = &["di", "tracing"];
 
 /// 커널의 정상 의존 나무에 없어야 하는 crate(전송은 따로 본다).
 const FORBIDDEN_IN_KERNEL: &[(&str, &str)] = &[
@@ -303,7 +303,7 @@ fn checker_catches_unlisted_and_forbidden_crates() {
     assert_eq!(
         found,
         [
-            "must not use external crate chrono: the kernel allows only [\"tracing\"]",
+            "must not use external crate chrono: the kernel allows only [\"di\", \"tracing\"]",
             "must not depend on serde_json (serialization format): mediator -> tracing -> serde_json",
         ]
     );
