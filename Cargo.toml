@@ -15,7 +15,7 @@ kernel = true
 [workspace]
 
 [dependencies]
-di = { git = "https://github.com/ifiers/rust-di", rev = "53248e9d1f318c4459c49a0c4fe29178e0ae95a9" }
+di = { git = "https://github.com/ifiers/rust-di", rev = "43af2ef0a4f38f47f1c2b112b895a195a9516e14" }
 tracing = "0.1.44"
 
 [dev-dependencies]
