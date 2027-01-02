@@ -1,4 +1,4 @@
-# scripts/check.ps1(버전, fmt, clippy, 시험, 구조 검사)을 Linux·Windows에서 돌린다.
+# scripts/check.ps1(버전, fmt, clippy, 시험, 구조 검사, rustdoc)을 Linux·Windows에서 돌린다.
 # 태그를 push하면 v<버전> 모양이고 Cargo.toml의 버전과 같은지도 본다(틀린 모양도 잡으려고 모든 태그에서 돈다).
 name: ci
 
@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# PR은 새 push가 앞 실행을 취소한다. main과 태그는 실행마다 그룹을 따로 둔다:
+# 한 그룹이면 잇따른 push에서 기다리던 실행이 취소된다.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -23,17 +25,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows는 README의 명령처럼 Windows PowerShell 5.1로 돌린다.
+        include:
+          - { os: ubuntu-latest, shell: pwsh }
+          - { os: windows-latest, shell: powershell }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       # rust-toolchain.toml의 버전과 rustfmt·clippy를 받는다(러너에 rustup이 있다).
       - name: toolchain
+        shell: bash
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: check
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./scripts/check.ps1 -Tag $env:RELEASE_TAG

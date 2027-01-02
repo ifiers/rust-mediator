@@ -4,7 +4,8 @@
 //! 1. `[package.metadata.architecture]` 표시가 [`marks`]와 같다.
 //! 2. 정상 의존 나무(전이 포함)에 전송 crate([`TRANSPORT_CRATES`])가 없다.
 //! 3. 바깥 crate는 [`ALLOWED_IN_KERNEL`]만 직접 쓰고, 정상 의존 나무에 런타임·DB·직렬화 형식이 없다.
-//! 4. 시험 의존 나무에도 비동기 런타임이 없다(처리기 시험은 런타임 없이).
+//! 4. 시험은 바깥 crate를 [`ALLOWED_IN_TESTS`]만 직접 쓰고, 시험 의존 나무에도 비동기 런타임이 없다
+//!    (처리기 시험은 런타임 없이).
 //!
 //! 모든 기능(feature)을 켠 그래프를 본다. 빌드 스크립트 의존은 보지 않는다.
 //! `checker_*`는 가짜 메타데이터로 규칙마다 일부러 어겨 잡히는지 본다.
@@ -20,7 +21,10 @@ fn marks() -> Value {
 }
 
 /// 커널이 직접 쓸 수 있는 바깥 crate.
-const ALLOWED_IN_KERNEL: &[&str] = &["tracing"];
+const ALLOWED_IN_KERNEL: &[&str] = &["di", "tracing"];
+
+/// 시험이 직접 쓸 수 있는 바깥 crate.
+const ALLOWED_IN_TESTS: &[&str] = &["pollster", "serde_json"];
 
 /// 커널의 정상 의존 나무에 없어야 하는 crate(전송은 따로 본다).
 const FORBIDDEN_IN_KERNEL: &[(&str, &str)] = &[
@@ -213,7 +217,15 @@ fn violations(graph: &Graph) -> Vec<String> {
         }
     }
 
-    // 4. 시험 의존 나무
+    // 4. 시험이 직접 쓰는 바깥 crate와 시험 의존 나무
+    for dep in graph.direct(&graph.root, true) {
+        let dep = graph.name(&dep);
+        if !ALLOWED_IN_TESTS.contains(&dep) {
+            found.push(format!(
+                "dev-dependencies must not use external crate {dep}: tests allow only {ALLOWED_IN_TESTS:?}"
+            ));
+        }
+    }
     for (dep, path) in graph.normal_tree(&graph.direct(&graph.root, true)) {
         if FORBIDDEN_IN_KERNEL_TESTS.contains(&dep) {
             found.push(format!(
@@ -303,7 +315,7 @@ fn checker_catches_unlisted_and_forbidden_crates() {
     assert_eq!(
         found,
         [
-            "must not use external crate chrono: the kernel allows only [\"tracing\"]",
+            "must not use external crate chrono: the kernel allows only [\"di\", \"tracing\"]",
             "must not depend on serde_json (serialization format): mediator -> tracing -> serde_json",
         ]
     );
@@ -311,11 +323,22 @@ fn checker_catches_unlisted_and_forbidden_crates() {
 
 #[test]
 fn checker_catches_a_runtime_in_the_tests() {
-    let found = check(marks(), &[], &["helper"], &[("helper", &["tokio"])]);
+    let found = check(marks(), &[], &["pollster"], &[("pollster", &["tokio"])]);
     assert_eq!(
         found,
         [
-            "dev-dependencies must not pull in tokio: handler tests run without a runtime: [dev] helper -> tokio"
+            "dev-dependencies must not pull in tokio: handler tests run without a runtime: [dev] pollster -> tokio"
+        ]
+    );
+}
+
+#[test]
+fn checker_catches_an_unlisted_crate_in_the_tests() {
+    let found = check(marks(), &[], &["futures-executor"], &[]);
+    assert_eq!(
+        found,
+        [
+            "dev-dependencies must not use external crate futures-executor: tests allow only [\"pollster\", \"serde_json\"]"
         ]
     );
 }

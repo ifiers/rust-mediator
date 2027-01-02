@@ -2,12 +2,13 @@
 //!
 //! - `bank`: 앱이 정한 맥락(`Caller`)·오류(`AppError`)·권한 단계(`PolicyBehavior`), `events after_commit`.
 //! - `custom`: 다른 앱 신원(기기 + 허가)과 오류. 커널을 고치지 않고 `context`·`error` 줄로만 바꾼다.
+//! - `recovery`: 안쪽 단계의 실패를 바깥 단계가 `Ok`로 바꾸는 파이프라인과, 기록 줄.
 //! - `outbox`: `events outbox` 모드. 커밋 단위가 아웃박스에 쓰고 `relay_outbox`가 배달한다.
 //!
 //! 맥락·오류·권한 타입은 모두 시험(= 앱) 코드에 있다. 커널에는 없다.
 
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 /// 일이 일어난 순서를 적는 공책. 시험마다 새로 만든다.
 #[derive(Clone, Default)]
@@ -22,11 +23,23 @@ impl Log {
     }
 }
 
-/// `tracing` 기록을 모으는 아주 작은 구독자(경고가 남는지 보려고).
+/// `tracing` 기록을 모으는 아주 작은 구독자. 스팬이 열리는 것도 `SPAN`을 붙여 적는다.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<String>>>);
 
 impl Capture {
+    /// `work`를 도는 동안 이 스레드의 기록을 모은다.
+    ///
+    /// `tracing`은 기록 지점을 처음 지날 때의 관심 여부를 프로세스 전체에 기억하고, 살아 있는 구독자가 하나면
+    /// 그 스레드의 기본 구독자에게만 묻는다. 그래서 나란히 도는 다른 시험이 구독자 없이 그 지점을 먼저
+    /// 지나면 여기에 모이지 않는다. 버리는 전역 구독자를 하나 두어 늘 관심이 있게 한다.
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        static GLOBAL: Once = Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(Capture::default()).expect("first global");
+        });
+        tracing::subscriber::with_default(self.clone(), work)
+    }
     fn lines(&self) -> Vec<String> {
         self.0.lock().expect("capture lock").clone()
     }
@@ -44,13 +57,23 @@ impl tracing::Subscriber for Capture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let meta = span.metadata();
+        let mut fields = Fields(format!(
+            "SPAN {} {} {} ",
+            meta.level(),
+            meta.target(),
+            meta.name()
+        ));
+        span.record(&mut fields);
+        self.0.lock().expect("capture lock").push(fields.0);
         tracing::span::Id::from_u64(1)
     }
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut fields = Fields(format!("{} ", event.metadata().level()));
+        let meta = event.metadata();
+        let mut fields = Fields(format!("{} {} ", meta.level(), meta.target()));
         event.record(&mut fields);
         self.0.lock().expect("capture lock").push(fields.0);
     }
@@ -348,6 +371,7 @@ mod bank {
         pub mediator Bank for Root;
         event Deposited => [FirstListener, FailingListener, SecondListener];
         context Caller;
+        events after_commit;
         pipeline [Outer, PolicyBehavior, ValidateBehavior, Inner];
         query Balance => BalanceHandler;
         command Deposit => DepositHandler;
@@ -488,13 +512,13 @@ mod bank {
         world.root.inner.rollback.store(true, Ordering::SeqCst);
         let capture = Capture::default();
 
-        let answer = tracing::subscriber::with_default(capture.clone(), || world.deposit(5));
+        let answer = capture.during(|| world.deposit(5));
 
         assert_eq!(answer, Err(AppError::Conflict("rolled back".into())));
         assert!(world.published().is_empty());
         assert!(
             capture.lines().iter().any(|line| line.starts_with("WARN")
-                && line.contains("committed events were not published")
+                && line.contains("events returned by the handler were not published")
                 && line.contains("dropped=1")),
             "{:?}",
             capture.lines()
@@ -507,7 +531,7 @@ mod bank {
         world.root.inner.stall.store(true, Ordering::SeqCst);
         let capture = Capture::default();
 
-        tracing::subscriber::with_default(capture.clone(), || {
+        capture.during(|| {
             let bank = world.bank(Caller::Anonymous);
             let mut request = bank.dispatch(Deposit {
                 amount: 5,
@@ -521,11 +545,9 @@ mod bank {
         assert!(world.log.lines().contains(&"commit".to_owned()));
         assert!(world.published().is_empty());
         assert!(
-            capture
-                .lines()
-                .iter()
-                .any(|line| line.contains("committed events were not published")
-                    && line.contains("test.deposit")),
+            capture.lines().iter().any(|line| line
+                .contains("events returned by the handler were not published")
+                && line.contains("test.deposit")),
             "{:?}",
             capture.lines()
         );
@@ -542,6 +564,13 @@ mod bank {
             Err(AppError::Invalid("amount must be positive".into()))
         );
         assert_eq!(world.log.lines(), ["outer in", "outer out"]);
+    }
+
+    #[test]
+    fn the_refusal_names_itself() {
+        let refusal = Invalid("name is empty".into());
+
+        assert_eq!(refusal.to_string(), "invalid request: name is empty");
     }
 
     #[test]
@@ -577,6 +606,14 @@ mod bank {
     }
 
     #[test]
+    fn a_clone_keeps_the_context_and_debug_hides_it() {
+        let bank = World::new().bank(Caller::System);
+
+        assert_eq!(bank.clone().context(), &Caller::System);
+        assert_eq!(format!("{bank:?}"), "Bank { .. }");
+    }
+
+    #[test]
     fn catalog_lists_declared_requests() {
         assert_eq!(
             Bank::CATALOG,
@@ -585,6 +622,8 @@ mod bank {
                 (Kind::Query, "test.balance")
             ]
         );
+        assert_eq!(Kind::Command.as_str(), "command");
+        assert_eq!(Kind::Query.as_str(), "query");
     }
 }
 
@@ -770,16 +809,428 @@ mod custom {
     }
 }
 
+/// 안쪽 단계가 실패하거나 끝나지 못했는데 바깥 단계가 `Ok`로 답하는 파이프라인. 기록 줄의 문구와
+/// 필드도 여기서 통째로 본다.
+mod recovery {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
+    use mediator::{
+        Behavior, BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx,
+        Fanout, HandleCommand, HandleQuery, Next, On, Publish, Query, Request, RequestCx,
+        TracingBehavior,
+    };
+
+    use super::Capture;
+
+    /// 처리기 뒤에서 안쪽 단계가 하는 일.
+    #[derive(Clone, Copy)]
+    enum After {
+        Pass,
+        RollBack,
+        Stall,
+        Panic,
+    }
+
+    /// 바깥 단계가 안쪽의 실패를 다루는 법.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Recover {
+        No,
+        Yes,
+        /// 안쪽을 부르지 않고 저장해 둔 답을 돌려준다.
+        Skip,
+        /// 끝나지 않은 안쪽 미래값을 버리지 않고 흘린다(`Drop`이 불리지 않는다).
+        Leak,
+    }
+
+    struct Pay {
+        after: After,
+        recover: Recover,
+    }
+    impl Request for Pay {
+        type Output = &'static str;
+        const NAME: &'static str = "test.pay";
+    }
+    impl Command for Pay {
+        type Event = Paid;
+    }
+    struct Paid;
+
+    struct PayHandler;
+    impl HandleCommand<Pay, (), String> for PayHandler {
+        fn handle<'a>(
+            &'a self,
+            _: Pay,
+            _: &'a RequestCx<()>,
+        ) -> BoxFuture<'a, CommandResult<Pay, String>> {
+            Box::pin(async { Ok(Committed::new("paid", vec![Paid, Paid])) })
+        }
+    }
+
+    /// 답이 없으면 실패하는 Query.
+    struct Look(Option<&'static str>);
+    impl Request for Look {
+        type Output = &'static str;
+        const NAME: &'static str = "test.look";
+    }
+    impl Query for Look {}
+
+    struct LookHandler;
+    impl HandleQuery<Look, (), String> for LookHandler {
+        fn handle<'a>(
+            &'a self,
+            query: Look,
+            _: &'a RequestCx<()>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move { query.0.ok_or_else(|| "nothing there".to_owned()) })
+        }
+    }
+
+    /// 트랜잭션 단계: 처리기 뒤에 커밋하거나, 되돌리거나, 커밋 전에 멈춘다.
+    struct Transaction;
+    impl Behavior<Pay, (), String> for Transaction {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                let after = request.after;
+                let output = next.run(request).await?;
+                match after {
+                    After::Pass => Ok(output),
+                    After::RollBack => Err("rolled back".to_owned()),
+                    After::Stall => std::future::pending().await,
+                    After::Panic => std::panic::resume_unwind(Box::new("stage panicked")),
+                }
+            })
+        }
+    }
+
+    /// 안쪽이 `Ok`면 커밋한다.
+    #[derive(Default)]
+    struct Commit(AtomicUsize);
+    impl Behavior<Pay, (), String> for Commit {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                let output = next.run(request).await?;
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(output)
+            })
+        }
+    }
+
+    /// 안쪽이 `Err`거나 바로 끝나지 않거나(제한 시간) panic하면 저장해 둔 답으로 `Ok`를 돌려준다.
+    struct Fallback;
+    impl Behavior<Pay, (), String> for Fallback {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                let recover = request.recover;
+                if recover == Recover::Skip {
+                    return Ok("cached");
+                }
+                if recover == Recover::No {
+                    return next.run(request).await;
+                }
+                let mut rest = next.run(request);
+                let first = std::future::poll_fn(|cx| {
+                    let poll = AssertUnwindSafe(|| rest.as_mut().poll(cx));
+                    Poll::Ready(catch_unwind(poll))
+                })
+                .await;
+                if recover == Recover::Leak {
+                    std::mem::forget(rest);
+                }
+                match first {
+                    Ok(Poll::Ready(Ok(output))) => Ok(output),
+                    Ok(Poll::Ready(Err(_)) | Poll::Pending) | Err(_) => Ok("fallback"),
+                }
+            })
+        }
+    }
+
+    struct Broken;
+    impl On<Paid, (), String> for Broken {
+        fn on<'a>(&'a self, _: &'a Paid, _: &'a EventCx<()>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("listener broke".to_owned()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct Published(AtomicUsize);
+    impl Publish<Paid, ()> for Published {
+        fn publish(&self, events: Vec<Envelope<Paid, ()>>) {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+        }
+    }
+
+    mediator::container! {
+        struct Root {
+            tracing: TracingBehavior,
+            fallback: Fallback,
+            transaction: Transaction,
+            commit: Commit,
+            pay: PayHandler,
+            look: LookHandler,
+            broken: Broken,
+            published: Published,
+            publish: dyn Publish<Paid, ()>,
+        }
+    }
+
+    mediator::mediator! {
+        mediator Shop for Root;
+        context ();
+        error String;
+        pipeline [TracingBehavior, Fallback, Transaction];
+        command Pay => PayHandler;
+        event Paid => [Broken];
+    }
+
+    // 실패를 Ok로 바꾸는 단계를 커밋하는 단계의 안쪽에 잘못 둔 모양.
+    mediator::mediator! {
+        mediator Misplaced for Root;
+        context ();
+        error String;
+        pipeline [Commit, Fallback, Transaction];
+        command Pay => PayHandler;
+    }
+
+    // 단계가 하나도 없는 모양.
+    mediator::mediator! {
+        mediator Bare for Root;
+        context ();
+        error String;
+        command Pay => PayHandler;
+    }
+
+    mediator::mediator! {
+        mediator Desk for Root;
+        context ();
+        error String;
+        pipeline [TracingBehavior];
+        query Look => LookHandler;
+    }
+
+    fn root() -> Arc<Root> {
+        let published = Arc::new(Published::default());
+        Arc::new(Root {
+            tracing: Arc::new(TracingBehavior),
+            fallback: Arc::new(Fallback),
+            transaction: Arc::new(Transaction),
+            commit: Arc::new(Commit::default()),
+            pay: Arc::new(PayHandler),
+            look: Arc::new(LookHandler),
+            broken: Arc::new(Broken),
+            published: published.clone(),
+            publish: published,
+        })
+    }
+
+    /// 답, 발행한 이벤트 수, 기록 줄(걸린 시간은 `_`로 바꾼다).
+    fn pay(after: After, recover: Recover) -> (Result<&'static str, String>, usize, Vec<String>) {
+        let root = root();
+        let capture = Capture::default();
+        let answer = capture.during(|| {
+            pollster::block_on(Shop::new(root.clone(), ()).dispatch(Pay { after, recover }))
+        });
+        let lines = capture.lines();
+        let lines = lines.iter().map(|line| hide_elapsed(line)).collect();
+        (answer, root.published.0.load(Ordering::SeqCst), lines)
+    }
+
+    fn hide_elapsed(line: &str) -> String {
+        line.split(' ')
+            .map(|word| match word.split_once("elapsed_us=") {
+                Some(_) => "elapsed_us=_",
+                None => word,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const NOT_PUBLISHED: &str = "WARN mediator::events message=events returned by the handler were not published: \
+         a pipeline stage failed or the request was dropped request=\"test.pay\" dropped=2 ";
+    const SPAN: &str = "SPAN INFO mediator::behavior request name=\"test.pay\" kind=\"command\" ";
+    const OK: &str = "INFO mediator::behavior message=request ok elapsed_us=_ ";
+
+    #[test]
+    fn a_passing_pipeline_publishes_and_records_the_request() {
+        let (answer, published, lines) = pay(After::Pass, Recover::No);
+
+        assert_eq!(answer, Ok("paid"));
+        assert_eq!(published, 2);
+        assert_eq!(lines, [SPAN, OK]);
+    }
+
+    #[test]
+    fn a_query_is_recorded_as_a_query() {
+        let look = |found| {
+            let capture = Capture::default();
+            let answer =
+                capture.during(|| pollster::block_on(Desk::new(root(), ()).dispatch(Look(found))));
+            let lines = capture.lines();
+            let lines: Vec<_> = lines.iter().map(|line| hide_elapsed(line)).collect();
+            (answer, lines)
+        };
+        let span = "SPAN INFO mediator::behavior request name=\"test.look\" kind=\"query\" ";
+
+        assert_eq!(
+            look(Some("found")),
+            (Ok("found"), vec![span.to_owned(), OK.to_owned()])
+        );
+        assert_eq!(
+            look(None),
+            (
+                Err("nothing there".to_owned()),
+                vec![
+                    span.to_owned(),
+                    "WARN mediator::behavior message=request failed request=\"test.look\" \
+                     elapsed_us=_ error=nothing there "
+                        .to_owned(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_mediator_without_stages_publishes_after_the_handler() {
+        let root = root();
+
+        let answer = pollster::block_on(Bare::new(root.clone(), ()).dispatch(Pay {
+            after: After::Pass,
+            recover: Recover::No,
+        }));
+
+        assert_eq!(answer, Ok("paid"));
+        assert_eq!(root.published.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_stage_that_answers_without_calling_the_rest_publishes_nothing() {
+        let (answer, published, lines) = pay(After::Pass, Recover::Skip);
+
+        assert_eq!(answer, Ok("cached"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, OK]);
+    }
+
+    #[test]
+    fn a_rolled_back_request_is_recorded_as_failed() {
+        let (answer, published, lines) = pay(After::RollBack, Recover::No);
+
+        assert_eq!(answer, Err("rolled back".to_owned()));
+        assert_eq!(published, 0);
+        assert_eq!(
+            lines,
+            [
+                SPAN,
+                "WARN mediator::behavior message=request failed request=\"test.pay\" elapsed_us=_ error=rolled back ",
+                NOT_PUBLISHED,
+            ]
+        );
+    }
+
+    #[test]
+    fn events_rolled_back_by_an_inner_stage_are_not_published_when_an_outer_stage_recovers() {
+        let (answer, published, lines) = pay(After::RollBack, Recover::Yes);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
+    }
+
+    #[test]
+    fn events_of_an_inner_stage_dropped_by_an_outer_stage_are_not_published() {
+        let (answer, published, lines) = pay(After::Stall, Recover::Yes);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
+    }
+
+    #[test]
+    fn events_of_an_inner_stage_leaked_by_an_outer_stage_are_not_published() {
+        let (answer, published, lines) = pay(After::Stall, Recover::Leak);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
+    }
+
+    #[test]
+    fn events_of_an_inner_stage_that_panicked_are_not_published() {
+        let (answer, published, lines) = pay(After::Panic, Recover::Yes);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
+    }
+
+    #[test]
+    fn a_recovering_stage_inside_the_committing_stage_loses_the_events_but_is_recorded() {
+        let root = root();
+        let capture = Capture::default();
+
+        let answer = capture.during(|| {
+            pollster::block_on(Misplaced::new(root.clone(), ()).dispatch(Pay {
+                after: After::RollBack,
+                recover: Recover::Yes,
+            }))
+        });
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(root.commit.0.load(Ordering::SeqCst), 1);
+        assert_eq!(root.published.0.load(Ordering::SeqCst), 0);
+        assert_eq!(capture.lines(), [NOT_PUBLISHED]);
+    }
+
+    #[test]
+    fn a_failed_event_handler_is_recorded_by_this_crate() {
+        let capture = Capture::default();
+        let root = root();
+        let envelope = Envelope::new(Paid, EventCx::new((), "test.pay"));
+
+        let delivery = capture.during(|| pollster::block_on(root.fanout(&envelope)));
+
+        let handler = std::any::type_name::<Broken>();
+        let event = std::any::type_name::<Paid>();
+        assert_eq!(delivery.failed(), [handler]);
+        assert_eq!(
+            capture.lines(),
+            [format!(
+                "WARN mediator::events message=event handler failed handler=\"{handler}\" \
+                 event=\"{event}\" cause=\"test.pay\" error=listener broke "
+            )]
+        );
+    }
+}
+
 /// `events outbox;` 모드. Command는 `NoEvents`, 커밋 단위가 상태와 이벤트를 함께 쓴다.
 mod outbox {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
 
     use mediator::{
         BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx, HandleCommand,
         NoEvents, On, Outbox, OutboxRow, PendingRows, Request, RequestCx, relay_outbox,
     };
 
-    use super::Log;
+    use super::{Capture, Log};
 
     /// 이 앱은 맥락이 필요 없다: 단위 타입.
     type Cx = ();
@@ -803,33 +1254,53 @@ mod outbox {
     pub struct Store {
         state: Mutex<StoreState>,
         pub fail_next_mark: Mutex<bool>,
+        pub fail_next_pending: Mutex<bool>,
+    }
+    /// DB의 아웃박스 행처럼 글자와 숫자만 담는다. 요청 이름은 `String`으로 돌아온다.
+    struct Row {
+        seq: u64,
+        account: u32,
+        cause: String,
+    }
+    impl Row {
+        fn restore(&self) -> OutboxRow<Opened, Cx> {
+            let cx = EventCx::new((), self.cause.clone());
+            (self.seq, Envelope::new(Opened(self.account), cx))
+        }
     }
     #[derive(Default)]
     struct StoreState {
         accounts: Vec<u32>,
-        outbox: Vec<OutboxRow<Opened, Cx>>,
+        outbox: Vec<Row>,
         delivered: u64,
         next_seq: u64,
     }
     impl Store {
-        fn commit(&self, id: u32, cx: EventCx<Cx>) {
+        fn commit(&self, id: u32, cx: &EventCx<Cx>) {
             let mut state = self.state.lock().expect("store");
             state.accounts.push(id);
             state.next_seq += 1;
             let seq = state.next_seq;
-            state.outbox.push((seq, Envelope::new(Opened(id), cx)));
+            state.outbox.push(Row {
+                seq,
+                account: id,
+                cause: cx.cause().to_owned(),
+            });
         }
     }
     impl Outbox<Opened, Cx> for Store {
         type Error = String;
         fn pending(&self, max: usize) -> PendingRows<'_, Opened, Cx, String> {
+            if std::mem::take(&mut *self.fail_next_pending.lock().expect("flag")) {
+                return Box::pin(async { Err("disk unreadable".to_owned()) });
+            }
             let state = self.state.lock().expect("store");
             let pending = state
                 .outbox
                 .iter()
-                .filter(|(seq, _)| *seq > state.delivered)
+                .filter(|row| row.seq > state.delivered)
                 .take(max)
-                .cloned()
+                .map(Row::restore)
                 .collect();
             Box::pin(async move { Ok(pending) })
         }
@@ -837,7 +1308,8 @@ mod outbox {
             let result = if std::mem::take(&mut *self.fail_next_mark.lock().expect("flag")) {
                 Err("disk full".to_owned())
             } else {
-                self.state.lock().expect("store").delivered = up_to;
+                let mut state = self.state.lock().expect("store");
+                state.delivered = state.delivered.max(up_to);
                 Ok(())
             };
             Box::pin(async move { result })
@@ -854,7 +1326,7 @@ mod outbox {
             cx: &'a RequestCx<Cx>,
         ) -> BoxFuture<'a, CommandResult<Open, String>> {
             Box::pin(async move {
-                self.store.commit(command.id, cx.event_cx());
+                self.store.commit(command.id, &cx.event_cx());
                 Ok(Committed::done(()))
             })
         }
@@ -862,8 +1334,14 @@ mod outbox {
 
     pub struct CountOpened {
         log: Log,
-        /// 이 계좌 번호의 이벤트를 한 번 실패한다.
-        fail_once: Mutex<Option<u32>>,
+        /// 이 계좌 번호의 이벤트에서 한 번 일으킬 문제.
+        trouble_once: Mutex<Option<(u32, Trouble)>>,
+    }
+    #[derive(Clone, Copy)]
+    enum Trouble {
+        Fail,
+        Panic,
+        Stall,
     }
     impl On<Opened, Cx, String> for CountOpened {
         fn on<'a>(
@@ -872,12 +1350,19 @@ mod outbox {
             cx: &'a EventCx<Cx>,
         ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
-                let mut fail = self.fail_once.lock().expect("flag");
-                if *fail == Some(event.0) {
-                    *fail = None;
-                    return Err("projection store down".to_owned());
+                let trouble = self
+                    .trouble_once
+                    .lock()
+                    .expect("flag")
+                    .take_if(|(id, _)| *id == event.0);
+                match trouble {
+                    Some((_, Trouble::Fail)) => return Err("projection store down".to_owned()),
+                    Some((_, Trouble::Panic)) => {
+                        std::panic::resume_unwind(Box::new("handler panicked"))
+                    }
+                    Some((_, Trouble::Stall)) => std::future::pending().await,
+                    None => {}
                 }
-                drop(fail);
                 self.log
                     .push(format!("opened {} via {}", event.0, cx.cause()));
                 Ok(())
@@ -911,7 +1396,7 @@ mod outbox {
             }),
             count: Arc::new(CountOpened {
                 log: log.clone(),
-                fail_once: Mutex::new(None),
+                trouble_once: Mutex::new(None),
             }),
         });
         (log, store, root)
@@ -941,6 +1426,23 @@ mod outbox {
     }
 
     #[test]
+    fn a_relay_can_run_as_its_own_task() {
+        // 런타임의 `spawn`이 요구하는 것: `Send + 'static`.
+        fn spawnable<T>(
+            task: impl Future<Output = T> + Send + 'static,
+        ) -> impl Future<Output = T> + Send + 'static {
+            task
+        }
+        let (log, store, root) = world();
+        pollster::block_on(Accounts::new(root.clone(), ()).dispatch(Open { id: 1 })).unwrap();
+
+        let task = spawnable(async move { relay_outbox(&*store, &*root, 10).await });
+
+        assert_eq!(pollster::block_on(task), Ok(1));
+        assert_eq!(log.lines(), ["opened 1 via acct.open"]);
+    }
+
+    #[test]
     fn a_failed_mark_redelivers_the_batch_at_least_once() {
         let (log, store, root) = world();
         pollster::block_on(Accounts::new(root.clone(), ()).dispatch(Open { id: 1 })).unwrap();
@@ -966,11 +1468,20 @@ mod outbox {
         for id in 1..=3 {
             pollster::block_on(accounts.dispatch(Open { id })).unwrap();
         }
-        *root.count.fail_once.lock().unwrap() = Some(2);
+        *root.count.trouble_once.lock().unwrap() = Some((2, Trouble::Fail));
 
-        let first = pollster::block_on(relay_outbox(&*store, &*root, 10));
+        let capture = Capture::default();
+        let first = capture.during(|| pollster::block_on(relay_outbox(&*store, &*root, 10)));
         let second = pollster::block_on(relay_outbox(&*store, &*root, 10));
 
+        let handler = std::any::type_name::<CountOpened>();
+        assert_eq!(
+            capture.lines().last().map(String::as_str),
+            Some(&*format!(
+                "WARN mediator::events message=event left pending; the next relay retries it \
+                 seq=2 cause=\"acct.open\" failed=[\"{handler}\"] "
+            ))
+        );
         assert_eq!(first, Ok(1), "delivered 1, stopped at the failed 2");
         assert_eq!(second, Ok(2));
         assert_eq!(
@@ -981,5 +1492,55 @@ mod outbox {
                 "opened 3 via acct.open"
             ]
         );
+    }
+
+    /// 계좌 1, 2, 3을 연 세상.
+    fn three_opened() -> (Log, Arc<Store>, Arc<Root>) {
+        let (log, store, root) = world();
+        let accounts = Accounts::new(root.clone(), ());
+        for id in 1..=3 {
+            pollster::block_on(accounts.dispatch(Open { id })).expect("open");
+        }
+        (log, store, root)
+    }
+
+    #[test]
+    fn a_relay_takes_at_most_max_rows_and_the_next_one_continues() {
+        let (log, store, root) = three_opened();
+
+        let relays = [(); 3].map(|()| pollster::block_on(relay_outbox(&*store, &*root, 2)));
+
+        assert_eq!(relays, [Ok(2), Ok(1), Ok(0)]);
+        assert_eq!(log.lines().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_read_is_returned_and_delivers_nothing() {
+        let (log, store, root) = three_opened();
+        *store.fail_next_pending.lock().unwrap() = true;
+
+        let failed = pollster::block_on(relay_outbox(&*store, &*root, 10));
+
+        assert_eq!(failed, Err("disk unreadable".to_owned()));
+        assert!(log.lines().is_empty());
+    }
+
+    #[test]
+    fn a_relay_that_panics_or_is_dropped_redelivers_the_batch_from_its_start() {
+        for trouble in [Trouble::Panic, Trouble::Stall] {
+            let (log, store, root) = three_opened();
+            *root.count.trouble_once.lock().unwrap() = Some((2, trouble));
+
+            let mut relay = Box::pin(relay_outbox(&*store, &*root, 10));
+            let mut cx = Context::from_waker(Waker::noop());
+            let first = catch_unwind(AssertUnwindSafe(|| relay.as_mut().poll(&mut cx)));
+            assert!(matches!(first, Err(_) | Ok(Poll::Pending)));
+            drop(relay);
+            let second = pollster::block_on(relay_outbox(&*store, &*root, 10));
+
+            assert_eq!(second, Ok(3));
+            let opened = ["1", "1", "2", "3"].map(|id| format!("opened {id} via acct.open"));
+            assert_eq!(log.lines(), opened);
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mediator"
-description = "응용 계층 공유 커널: Command·Query·Event 모양, 처리기 트레이트, 미디에이터 매크로, 컴파일 시점 DI(Provide)"
+description = "응용 계층 공유 커널: Command·Query·Event 모양, 처리기 트레이트, 미디에이터 매크로"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -16,7 +16,9 @@ kernel = true
 [workspace]
 
 [dependencies]
-tracing = "0.1.44"
+di = { git = "https://github.com/ifiers/rust-di", tag = "v0.1.0" }
+# 기본 기능 attributes는 #[instrument]용 proc-macro(syn 등)를 끌고 온다. 쓰지 않으므로 끈다.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 pollster = "1.0.3"

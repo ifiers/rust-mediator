@@ -39,6 +39,10 @@ if (-not $Tag) {
     Write-Host 'version: no tag given, tag comparison skipped'
     exit 0
 }
+if ($Tag -cnotmatch '^v\d+\.\d+\.\d+$') {
+    Write-Host "version: FAILED: tag $Tag is not v<MAJOR>.<MINOR>.<PATCH>"
+    exit 1
+}
 if ($Tag -cne "v$version") {
     Write-Host "version: FAILED: tag $Tag does not match v$version"
     exit 1

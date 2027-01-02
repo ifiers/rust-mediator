@@ -1,7 +1,8 @@
 use crate::{BoxFuture, Event, EventCx, Invalid};
 
-/// 요청 종류. 파이프라인 단계와 기록이 쓴다.
+/// 요청 종류. 파이프라인 단계와 기록이 쓴다. 종류가 늘 수 있으므로 `match`에 `_` 가지를 둔다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// 상태를 바꾸는 요청. 처리기 하나, 애그리거트 하나.
     Command,
@@ -24,10 +25,13 @@ pub trait Request: Send + 'static {
     /// 처리기가 돌려주는 답.
     type Output: Send + 'static;
     /// 기록·카탈로그에 쓰는 이름. `<컨텍스트>.<동사_목적어>`, 예: `inventory.adjust_stock`.
+    /// 이벤트를 일으킨 요청의 이름([`EventCx::cause`])으로도 쓰여 아웃박스에 저장될 수 있다. 서로 다른 요청의
+    /// 이름이 같아도 컴파일되므로, 겹치지 않는지는 미디에이터의 `CATALOG`로 시험한다.
     const NAME: &'static str;
 
     /// 모양·크기만 본다(빈 값, 범위). 업무 규칙은 애그리거트가 본다.
-    /// [`ValidateBehavior`](crate::ValidateBehavior)가 처리기보다 먼저 부른다.
+    /// [`ValidateBehavior`](crate::ValidateBehavior)가 처리기보다 먼저 부른다. 그 단계를 `pipeline`에 넣지 않으면
+    /// 불리지 않는다.
     fn validate(&self) -> Result<(), Invalid> {
         Ok(())
     }
@@ -43,9 +47,10 @@ pub trait Command: Request {
 /// 읽기만 하는 요청. 처리기는 정확히 하나이고 상태를 바꾸지 않는다.
 pub trait Query: Request {}
 
-/// Command 처리기가 커밋을 마친 뒤 돌려주는 값: 답과, 발행할 도메인 이벤트.
+/// Command 처리기가 저장을 마친 뒤 돌려주는 값: 답과, 발행할 도메인 이벤트.
 ///
-/// 처리기는 이벤트를 직접 발행하지 않는다. 저장(커밋)이 성공한 뒤에만 이 값을 만들어 돌려주고,
+/// 처리기는 이벤트를 직접 발행하지 않는다. 저장이 성공한 뒤에만 이 값을 만들어 돌려주고(커밋까지 하거나,
+/// 커밋을 쥔 [트랜잭션 단계](crate::Behavior)에 맡긴다),
 /// 미디에이터가 파이프라인이 `Ok`로 끝난 뒤에 발행 포트로 넘긴다(ADR 0002 결정 4).
 #[derive(Debug)]
 pub struct Committed<O, E> {
@@ -54,7 +59,7 @@ pub struct Committed<O, E> {
 }
 
 impl<O, E> Committed<O, E> {
-    /// 커밋이 끝난 뒤에 만든다.
+    /// 저장이 성공한 뒤에 만든다.
     pub fn new(output: O, events: Vec<E>) -> Self {
         Self { output, events }
     }
@@ -78,7 +83,8 @@ impl<O> Committed<O, crate::NoEvents> {
 /// 요청 하나의 맥락. 미디에이터가 만들어 파이프라인과 처리기에 넘긴다.
 ///
 /// `Ctx`는 앱이 정하는 요청 맥락(`mediator!`의 `context` 줄)이다. 커널은 열어 보지 않는다.
-/// 신원·상관 ID처럼 요청마다 다른 것은 앱이 여기에 담는다.
+/// 신원·상관 ID처럼 요청마다 다른 것은 앱이 여기에 담는다. `Debug`는 이 맥락도 그 타입의 `Debug`로
+/// 찍으므로, 비밀을 담으면 그 타입의 `Debug`에서 가린다.
 #[derive(Clone, Debug)]
 pub struct RequestCx<Ctx> {
     context: Ctx,
@@ -120,13 +126,62 @@ impl<Ctx> RequestCx<Ctx> {
     }
 }
 
-/// Command 처리기가 돌려주는 값: 커밋한 뒤의 답과 이벤트, 또는 오류.
+/// Command 처리기가 돌려주는 값: 저장한 뒤의 답과 이벤트, 또는 오류.
 pub type CommandResult<C, E> = Result<Committed<<C as Request>::Output, <C as Command>::Event>, E>;
 
 /// Command 처리기. `Ctx`·`E`는 앱의 요청 맥락·오류 타입. 컨텍스트 크레이트의 처리기는 보통 둘 다
-/// 제네릭으로 두고(`impl<Ctx, E: From<자기 오류>> HandleCommand<C, Ctx, E> for ..`) 앱을 모른다.
+/// 제네릭으로 두고 앱을 모른다. `cx`를 쓰면 `Ctx: Sync`가, [`RequestCx::event_cx`]를 부르면 `Clone`이, 얻은
+/// 맥락을 `await` 너머로 쥐면 `Send`가 필요하다([`BoxFuture`]가 `Send`라서):
+///
+/// ```
+/// use mediator::{
+///     BoxFuture, Command, CommandResult, Committed, EventCx, HandleCommand, Kind, NoEvents, Request,
+///     RequestCx,
+/// };
+///
+/// struct Open;
+/// impl Request for Open {
+///     type Output = ();
+///     const NAME: &'static str = "acct.open";
+/// }
+/// impl Command for Open {
+///     type Event = NoEvents;
+/// }
+///
+/// /// 이 컨텍스트의 오류. 앱의 오류로는 `From`으로 바뀐다.
+/// #[derive(Debug)]
+/// struct StoreDown;
+///
+/// async fn save<Ctx>(cx: EventCx<Ctx>) -> Result<(), StoreDown> {
+///     assert_eq!(cx.cause(), "acct.open");
+///     Ok(())
+/// }
+///
+/// struct OpenHandler;
+/// impl<Ctx, E> HandleCommand<Open, Ctx, E> for OpenHandler
+/// where
+///     Ctx: Clone + Send + Sync,
+///     E: From<StoreDown>,
+/// {
+///     fn handle<'a>(
+///         &'a self,
+///         _: Open,
+///         cx: &'a RequestCx<Ctx>,
+///     ) -> BoxFuture<'a, CommandResult<Open, E>> {
+///         Box::pin(async move {
+///             save(cx.event_cx()).await?;
+///             Ok(Committed::done(()))
+///         })
+///     }
+/// }
+///
+/// let cx = RequestCx::new("app context", Open::NAME, Kind::Command);
+/// let answer: CommandResult<Open, StoreDown> = pollster::block_on(OpenHandler.handle(Open, &cx));
+/// assert!(answer.is_ok());
+/// ```
 pub trait HandleCommand<C: Command, Ctx, E>: Send + Sync + 'static {
-    /// 애그리거트를 불러 바꾸고 저장(커밋)한 뒤 [`Committed`]를 돌려준다.
+    /// 애그리거트를 불러 바꾸고 저장한 뒤 [`Committed`]를 돌려준다. 커밋은 처리기가 하거나 트랜잭션 단계가
+    /// 한다.
     fn handle<'a>(
         &'a self,
         command: C,
@@ -154,5 +209,9 @@ pub trait Dispatch<R: Request>: Send + Sync {
 
     /// 파이프라인을 거쳐 처리기를 부른다. Command면 파이프라인이 `Ok`로 끝난 뒤 이벤트를 발행
     /// 포트에 넘기고 답한다(배달은 기다리지 않는다).
+    ///
+    /// Command의 `Err`는 저장되지 않았다는 뜻이 아닐 수 있다: 커밋한 뒤에 도는 단계가 실패했거나, 저장소의 커밋
+    /// 답을 받지 못했을 수 있다([`Behavior`](crate::Behavior)). 다시 보내도 되는 Command는 멱등하게 만든다
+    /// (ADR 0002 결정 9).
     fn dispatch(&self, request: R) -> BoxFuture<'_, Result<R::Output, Self::Error>>;
 }
