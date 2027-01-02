@@ -71,10 +71,11 @@ fn main() {}
 
 case!(
     /// 견줄 것: 이 모양은 컴파일된다. 이벤트가 없는 `Reset`도 기본 모드에서는 발행 포트를 등록한다.
+    /// `event` 줄의 처리기는 없어도 된다.
     Valid, "",
     [handler: Handler, policy: PolicyStage, numbers: dyn Publish<u32, ()>, none: dyn Publish<NoEvents, ()>],
-    [context (); error String; pipeline [PolicyStage]; command Add => Handler; command Reset => Handler;],
-    "let _ = (app.dispatch(Add), app.dispatch(Reset));"
+    [context (); error String; pipeline [PolicyStage]; command Add => Handler; command Reset => Handler; event u32 => [];],
+    "let _ = (app.dispatch(Add), app.dispatch(Reset), mediator::Fanout::<u32, ()>::fanout(&*root, &mediator::Envelope::new(1, mediator::EventCx::new((), \"test.add\"))));"
 );
 case!(
     /// 선언하지 않은 요청을 보냄.
