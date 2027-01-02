@@ -82,11 +82,19 @@ impl Publish<Added, ()> for Published {
     }
 }
 
+/// 이벤트가 없는 Command가 요구하는 발행 포트. 불리지 않는다.
+struct NeverPublished;
+impl Publish<NoEvents, ()> for NeverPublished {
+    fn publish(&self, _: Vec<Envelope<NoEvents, ()>>) {
+        panic!("published for a command without events");
+    }
+}
+
 mod composition {
     #![no_implicit_prelude]
 
     use super::alloc::sync::Arc;
-    use super::{Add, Added, Count, Handler, Published, Reset, String};
+    use super::{Add, Added, Count, Handler, NeverPublished, Published, Reset, String};
 
     ::mediator::container! {
         pub(super) struct Root {
@@ -94,6 +102,7 @@ mod composition {
             tracing: ::mediator::TracingBehavior,
             published: Published,
             publish: dyn ::mediator::Publish<Added, ()>,
+            never: dyn ::mediator::Publish<::mediator::NoEvents, ()>,
         }
     }
 
@@ -103,6 +112,7 @@ mod composition {
         error String;
         pipeline [::mediator::TracingBehavior];
         command Add => Handler;
+        command Reset => Handler;
         query Count => Handler;
         event Added => [Handler];
     }
@@ -133,6 +143,7 @@ mod composition {
             tracing: Arc::new(::mediator::TracingBehavior),
             published: published.clone(),
             publish: published,
+            never: Arc::new(NeverPublished),
         });
         let after_commit = AfterCommit::new(root.clone(), ());
         let by_outbox = ByOutbox::new(root.clone(), ());
@@ -146,6 +157,7 @@ fn mediator_works_in_a_no_std_crate_without_the_prelude() {
 
     assert_eq!(pollster::block_on(after_commit.dispatch(Add)), Ok(1));
     assert_eq!(root.published(), 2);
+    assert_eq!(pollster::block_on(after_commit.dispatch(Reset)), Ok(()));
     assert_eq!(pollster::block_on(after_commit.dispatch(Count)), Ok(7));
     assert_eq!(pollster::block_on(by_outbox.dispatch(Reset)), Ok(()));
 

@@ -8,7 +8,7 @@
 //! 맥락·오류·권한 타입은 모두 시험(= 앱) 코드에 있다. 커널에는 없다.
 
 use std::fmt::{self, Write as _};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 /// 일이 일어난 순서를 적는 공책. 시험마다 새로 만든다.
 #[derive(Clone, Default)]
@@ -28,6 +28,18 @@ impl Log {
 struct Capture(Arc<Mutex<Vec<String>>>);
 
 impl Capture {
+    /// `work`를 도는 동안 이 스레드의 기록을 모은다.
+    ///
+    /// `tracing`은 기록 지점을 처음 지날 때의 관심 여부를 프로세스 전체에 기억하고, 살아 있는 구독자가 하나면
+    /// 그 스레드의 기본 구독자에게만 묻는다. 그래서 나란히 도는 다른 시험이 구독자 없이 그 지점을 먼저
+    /// 지나면 여기에 모이지 않는다. 버리는 전역 구독자를 하나 두어 늘 관심이 있게 한다.
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        static GLOBAL: Once = Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(Capture::default()).expect("first global");
+        });
+        tracing::subscriber::with_default(self.clone(), work)
+    }
     fn lines(&self) -> Vec<String> {
         self.0.lock().expect("capture lock").clone()
     }
@@ -499,7 +511,7 @@ mod bank {
         world.root.inner.rollback.store(true, Ordering::SeqCst);
         let capture = Capture::default();
 
-        let answer = tracing::subscriber::with_default(capture.clone(), || world.deposit(5));
+        let answer = capture.during(|| world.deposit(5));
 
         assert_eq!(answer, Err(AppError::Conflict("rolled back".into())));
         assert!(world.published().is_empty());
@@ -518,7 +530,7 @@ mod bank {
         world.root.inner.stall.store(true, Ordering::SeqCst);
         let capture = Capture::default();
 
-        tracing::subscriber::with_default(capture.clone(), || {
+        capture.during(|| {
             let bank = world.bank(Caller::Anonymous);
             let mut request = bank.dispatch(Deposit {
                 amount: 5,
@@ -782,6 +794,7 @@ mod custom {
 /// 안쪽 단계가 실패하거나 끝나지 못했는데 바깥 단계가 `Ok`로 답하는 파이프라인. 기록 줄의 문구와
 /// 필드도 여기서 통째로 본다.
 mod recovery {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -800,6 +813,7 @@ mod recovery {
         Pass,
         RollBack,
         Stall,
+        Panic,
     }
 
     struct Pay {
@@ -842,12 +856,13 @@ mod recovery {
                     After::Pass => Ok(output),
                     After::RollBack => Err("rolled back".to_owned()),
                     After::Stall => std::future::pending().await,
+                    After::Panic => std::panic::resume_unwind(Box::new("stage panicked")),
                 }
             })
         }
     }
 
-    /// 안쪽이 `Err`거나 바로 끝나지 않으면(제한 시간) 저장해 둔 답으로 `Ok`를 돌려준다.
+    /// 안쪽이 `Err`거나 바로 끝나지 않거나(제한 시간) panic하면 저장해 둔 답으로 `Ok`를 돌려준다.
     struct Fallback;
     impl Behavior<Pay, (), String> for Fallback {
         fn around<'a>(
@@ -861,10 +876,14 @@ mod recovery {
                     return next.run(request).await;
                 }
                 let mut rest = pin!(next.run(request));
-                let first = std::future::poll_fn(|cx| Poll::Ready(rest.as_mut().poll(cx))).await;
+                let first = std::future::poll_fn(|cx| {
+                    let poll = AssertUnwindSafe(|| rest.as_mut().poll(cx));
+                    Poll::Ready(catch_unwind(poll))
+                })
+                .await;
                 match first {
-                    Poll::Ready(Ok(output)) => Ok(output),
-                    Poll::Ready(Err(_)) | Poll::Pending => Ok("fallback"),
+                    Ok(Poll::Ready(Ok(output))) => Ok(output),
+                    Ok(Poll::Ready(Err(_)) | Poll::Pending) | Err(_) => Ok("fallback"),
                 }
             })
         }
@@ -923,7 +942,7 @@ mod recovery {
     fn pay(after: After, recover: bool) -> (Result<&'static str, String>, usize, Vec<String>) {
         let root = root();
         let capture = Capture::default();
-        let answer = tracing::subscriber::with_default(capture.clone(), || {
+        let answer = capture.during(|| {
             pollster::block_on(Shop::new(root.clone(), ()).dispatch(Pay { after, recover }))
         });
         let lines = capture.lines();
@@ -990,14 +1009,21 @@ mod recovery {
     }
 
     #[test]
+    fn events_of_an_inner_stage_that_panicked_are_not_published() {
+        let (answer, published, lines) = pay(After::Panic, true);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+    }
+
+    #[test]
     fn a_failed_event_handler_is_recorded_by_this_crate() {
         let capture = Capture::default();
         let root = root();
         let envelope = Envelope::new(Paid, EventCx::new((), "test.pay"));
 
-        let delivery = tracing::subscriber::with_default(capture.clone(), || {
-            pollster::block_on(root.fanout(&envelope))
-        });
+        let delivery = capture.during(|| pollster::block_on(root.fanout(&envelope)));
 
         let handler = std::any::type_name::<Broken>();
         let event = std::any::type_name::<Paid>();
@@ -1228,9 +1254,7 @@ mod outbox {
         *root.count.fail_once.lock().unwrap() = Some(2);
 
         let capture = Capture::default();
-        let first = tracing::subscriber::with_default(capture.clone(), || {
-            pollster::block_on(relay_outbox(&*store, &*root, 10))
-        });
+        let first = capture.during(|| pollster::block_on(relay_outbox(&*store, &*root, 10)));
         let second = pollster::block_on(relay_outbox(&*store, &*root, 10));
 
         let handler = std::any::type_name::<CountOpened>();
