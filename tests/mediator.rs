@@ -1499,7 +1499,7 @@ mod outbox {
         let (log, store, root) = world();
         let accounts = Accounts::new(root.clone(), ());
         for id in 1..=3 {
-            pollster::block_on(accounts.dispatch(Open { id })).unwrap();
+            pollster::block_on(accounts.dispatch(Open { id })).expect("open");
         }
         (log, store, root)
     }

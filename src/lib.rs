@@ -2,10 +2,10 @@
 //!
 //! - 유스케이스의 모양: [`Request`], [`Command`], [`Query`], [`Kind`], [`Event`], [`NoEvents`]
 //! - 처리기: [`HandleCommand`], [`HandleQuery`], [`On`]. 받는 것은 [`RequestCx`]·[`EventCx`], Command의 답은
-//!   [`Committed`]([`CommandResult`]), 미래값은 [`BoxFuture`]
+//!   [`Committed`]를 담은 [`CommandResult`], 미래값은 [`BoxFuture`]
 //! - 부르는 쪽이 아는 것: [`Dispatch`]
 //! - 파이프라인: [`Behavior`], [`Next`], [`TracingBehavior`], [`ValidateBehavior`]
-//! - 발행·배달: [`Publish`], [`Envelope`], [`Fanout`], [`Delivery`], [`Outbox`]([`OutboxRow`], [`PendingRows`]),
+//! - 발행·배달: [`Publish`], [`Envelope`], [`Fanout`], [`Delivery`], [`Outbox`], [`OutboxRow`], [`PendingRows`],
 //!   [`relay_outbox`]
 //! - 요청 맥락·오류: 앱이 `mediator!`의 `context`·`error` 줄로 정한다. 커널은 실어 나르기만 하고,
 //!   신원·권한·오류 종류를 모른다. 커널이 아는 거절은 모양 검사의 [`Invalid`] 하나.
