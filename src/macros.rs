@@ -38,14 +38,17 @@
 /// - 단계가 그 요청을 처리할 수 없음(예: 앱 권한 단계가 요구하는 트레이트가 없는 요청): `Behavior<..>` 없음.
 /// - 아웃박스 모드에 이벤트를 내는 Command: `<C as Command>::Event == NoEvents` 아님.
 /// - 같은 요청·이벤트를 두 줄에: impl 겹침. `context`·`error`·`events`·`pipeline` 두 번, `context`·`error`
-///   없음: 매크로 오류.
+///   없음, `events`에 `after_commit`·`outbox`가 아닌 것: 매크로 오류.
+///
+/// 머리 줄에 붙인 속성과 문서 주석은 구조체에만 붙는다. 조건부로 선언하려면 매크로 호출 앞에
+/// `#[cfg(..)]`를 적는다.
 ///
 /// Command가 내는 이벤트 타입의 `event` 줄이 없는 것은 여기서 잡히지 않는다. 배달하는 코드가
 /// 컨테이너에 `Fanout<E, Ctx>`를 요구할 때 컴파일 오류가 된다.
 ///
 /// 아웃박스 모드에 이벤트를 내는 Command를 올리면 컴파일되지 않는다:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0271
 /// use mediator::{BoxFuture, Command, CommandResult, Committed, HandleCommand, Request, RequestCx};
 ///
 /// struct Ping;
@@ -73,6 +76,19 @@
 ///     error String;
 ///     events outbox;
 ///     command Ping => PingHandler;
+/// }
+/// fn main() {}
+/// ```
+///
+/// `events` 줄에 없는 모드를 적어도 컴파일되지 않는다:
+///
+/// ```compile_fail
+/// struct Root;
+/// mediator::mediator! {
+///     mediator M for Root;
+///     context ();
+///     error String;
+///     events after_comit; // 오타
 /// }
 /// fn main() {}
 /// ```
@@ -166,16 +182,29 @@ macro_rules! __mediator_lines {
             rest [$($rest)*]
         }
     };
-    // events (한 번)
+    // events (한 번). 모드는 둘뿐이다
     (
         $meta:tt $vis:tt $name:tt $root:tt
         context $context:tt error $error:tt events [] pipeline $pipeline:tt
         commands $commands:tt queries $queries:tt evs $evs:tt
-        rest [events $mode:ident; $($rest:tt)*]
+        rest [events after_commit; $($rest:tt)*]
     ) => {
         $crate::__mediator_lines! {
             $meta $vis $name $root
-            context $context error $error events [$mode] pipeline $pipeline
+            context $context error $error events [after_commit] pipeline $pipeline
+            commands $commands queries $queries evs $evs
+            rest [$($rest)*]
+        }
+    };
+    (
+        $meta:tt $vis:tt $name:tt $root:tt
+        context $context:tt error $error:tt events [] pipeline $pipeline:tt
+        commands $commands:tt queries $queries:tt evs $evs:tt
+        rest [events outbox; $($rest:tt)*]
+    ) => {
+        $crate::__mediator_lines! {
+            $meta $vis $name $root
+            context $context error $error events [outbox] pipeline $pipeline
             commands $commands queries $queries evs $evs
             rest [$($rest)*]
         }
@@ -257,7 +286,7 @@ macro_rules! __mediator_lines {
     // 그 밖: 모르는 줄, 또는 한 번만 쓰는 줄을 두 번
     ($meta:tt $vis:tt $name:tt $root:tt $($state:tt)*) => {
         ::core::compile_error!(
-            "mediator!: unknown line, or `context`/`error`/`events`/`pipeline` given twice. \
+            "mediator!: unknown line or `events` mode, or `context`/`error`/`events`/`pipeline` given twice. \
              Lines: context T; error T; events after_commit|outbox; pipeline [..]; \
              command C => H; query Q => H; event E => [H, ..];"
         );
@@ -335,7 +364,7 @@ macro_rules! __mediator_emit {
                     '_,
                     ::core::result::Result<<$query as $crate::Request>::Output, $err>,
                 > {
-                    ::std::boxed::Box::pin(async move {
+                    $crate::__private::Box::pin(async move {
                         let cx = $crate::RequestCx::<$who>::new(
                             ::core::clone::Clone::clone(&self.context),
                             <$query as $crate::Request>::NAME,
@@ -345,7 +374,7 @@ macro_rules! __mediator_emit {
                         let root: &$root = &self.root;
                         let handler = $crate::__private::Provide::<$query_handler>::provide(root);
                         let last = $crate::Next::new(move |request: $query| {
-                            let fut: $crate::BoxFuture<'_, _> = ::std::boxed::Box::pin(async move {
+                            let fut: $crate::BoxFuture<'_, _> = $crate::__private::Box::pin(async move {
                                 <$query_handler as $crate::HandleQuery<$query, $who, $err>>::handle(
                                     &*handler, request, cx,
                                 )
@@ -365,8 +394,8 @@ macro_rules! __mediator_emit {
                     &'a self,
                     envelope: &'a $crate::Envelope<$event, $who>,
                 ) -> $crate::BoxFuture<'a, $crate::Delivery> {
-                    ::std::boxed::Box::pin(async move {
-                        let mut delivery = $crate::Delivery::default();
+                    $crate::__private::Box::pin(async move {
+                        let mut delivery = <$crate::Delivery as ::core::default::Default>::default();
                         $(
                             let handler = $crate::__private::Provide::<$event_handler>::provide(self);
                             if let ::core::result::Result::Err(error) =
@@ -418,7 +447,7 @@ macro_rules! __mediator_command {
                 '_,
                 ::core::result::Result<<$command as $crate::Request>::Output, $err>,
             > {
-                ::std::boxed::Box::pin(async move {
+                $crate::__private::Box::pin(async move {
                     let cx = $crate::RequestCx::<$who>::new(
                         ::core::clone::Clone::clone(&self.context),
                         <$command as $crate::Request>::NAME,
@@ -436,7 +465,7 @@ macro_rules! __mediator_command {
                         let fut: $crate::BoxFuture<
                             '_,
                             ::core::result::Result<<$command as $crate::Request>::Output, $err>,
-                        > = ::std::boxed::Box::pin(async move {
+                        > = $crate::__private::Box::pin(async move {
                             let committed =
                                 <$handler as $crate::HandleCommand<$command, $who, $err>>::handle(
                                     &*handler, request, cx,
@@ -484,20 +513,15 @@ macro_rules! __mediator_publish {
     (after_commit, $root:expr, $who:ty, $command:ty, $events:expr, $cx:expr) => {{
         let events = $events;
         if !events.is_empty() {
-            let event_cx = $cx.event_cx();
-            let envelopes = events
-                .into_iter()
-                .map(|event| $crate::Envelope::new(event, ::core::clone::Clone::clone(&event_cx)))
-                .collect();
             let publish = $crate::__private::Provide::<
                 dyn $crate::Publish<<$command as $crate::Command>::Event, $who>,
             >::provide($root);
-            publish.publish(envelopes);
+            publish.publish($crate::__private::envelopes(events, &$cx.event_cx()));
         }
     }};
     (outbox, $root:expr, $who:ty, $command:ty, $events:expr, $cx:expr) => {{
         // 아웃박스 모드: 이벤트 타입이 NoEvents라 늘 비어 있다. 커밋 단위가 넘긴다.
-        let _: ::std::vec::Vec<$crate::NoEvents> = $events;
+        let _: $crate::__private::Vec<$crate::NoEvents> = $events;
     }};
 }
 
@@ -518,7 +542,7 @@ macro_rules! __pipeline {
     ) => {{
         let behavior = $crate::__private::Provide::<$first>::provide($root);
         let next = $crate::Next::new(move |request: $req| {
-            let fut: $crate::BoxFuture<'_, _> = ::std::boxed::Box::pin(async move {
+            let fut: $crate::BoxFuture<'_, _> = $crate::__private::Box::pin(async move {
                 $crate::__pipeline!($root, $cx, request, $last, $req, $who, $err, [$($rest),*])
             });
             fut

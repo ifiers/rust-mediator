@@ -2,6 +2,7 @@ use crate::{BoxFuture, Event, EventCx, Invalid};
 
 /// 요청 종류. 파이프라인 단계와 기록이 쓴다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// 상태를 바꾸는 요청. 처리기 하나, 애그리거트 하나.
     Command,

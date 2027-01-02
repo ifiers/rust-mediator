@@ -40,13 +40,17 @@ pub use request::{
 /// 이 타입을 돌려준다. 몸은 `Box::pin(async move { ... })`로 쓴다.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// 매크로가 펼친 코드가 쓰는 경로. 직접 쓰지 않는다.
+/// 매크로가 펼친 코드가 쓰는 경로. `no_std` crate에는 `::std`가 없어 이 crate를 거친다. 직접 쓰지 않는다.
 #[doc(hidden)]
 pub mod __private {
     pub use di::Provide;
-    pub use std::any::type_name;
-    pub use std::sync::Arc;
+    pub use std::{any::type_name, boxed::Box, sync::Arc, vec::Vec};
     pub use tracing;
 
-    pub use crate::events::Held;
+    pub use crate::events::{Held, envelopes};
 }
+
+/// README의 예를 문서 시험으로 컴파일하고 돌린다.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -51,8 +51,9 @@ impl<Ctx> EventCx<Ctx> {
     }
 }
 
-/// 발행·배달 단위: 이벤트와 그 맥락.
+/// 발행·배달 단위: 이벤트와 그 맥락. [`Envelope::new`]로 만든다.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Envelope<E, Ctx> {
     /// 커밋된 이벤트.
     pub event: E,
@@ -65,6 +66,15 @@ impl<E, Ctx> Envelope<E, Ctx> {
     pub fn new(event: E, cx: EventCx<Ctx>) -> Self {
         Self { event, cx }
     }
+}
+
+/// 한 요청의 이벤트들을 그 맥락과 함께 싼다. 미디에이터 매크로만 쓴다.
+#[doc(hidden)]
+pub fn envelopes<E, Ctx: Clone>(events: Vec<E>, cx: &EventCx<Ctx>) -> Vec<Envelope<E, Ctx>> {
+    events
+        .into_iter()
+        .map(|event| Envelope::new(event, cx.clone()))
+        .collect()
 }
 
 /// 도메인 이벤트 처리기. `Ctx`·`Err`는 앱의 요청 맥락·오류 타입.
