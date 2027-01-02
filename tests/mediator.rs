@@ -1426,6 +1426,23 @@ mod outbox {
     }
 
     #[test]
+    fn a_relay_can_run_as_its_own_task() {
+        // 런타임의 `spawn`이 요구하는 것: `Send + 'static`.
+        fn spawnable<T>(
+            task: impl Future<Output = T> + Send + 'static,
+        ) -> impl Future<Output = T> + Send + 'static {
+            task
+        }
+        let (log, store, root) = world();
+        pollster::block_on(Accounts::new(root.clone(), ()).dispatch(Open { id: 1 })).unwrap();
+
+        let task = spawnable(async move { relay_outbox(&*store, &*root, 10).await });
+
+        assert_eq!(pollster::block_on(task), Ok(1));
+        assert_eq!(log.lines(), ["opened 1 via acct.open"]);
+    }
+
+    #[test]
     fn a_failed_mark_redelivers_the_batch_at_least_once() {
         let (log, store, root) = world();
         pollster::block_on(Accounts::new(root.clone(), ()).dispatch(Open { id: 1 })).unwrap();
