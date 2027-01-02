@@ -804,7 +804,6 @@ mod custom {
 /// 필드도 여기서 통째로 본다.
 mod recovery {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
@@ -825,9 +824,18 @@ mod recovery {
         Panic,
     }
 
+    /// 바깥 단계가 안쪽의 실패를 다루는 법.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Recover {
+        No,
+        Yes,
+        /// 끝나지 않은 안쪽 미래값을 버리지 않고 흘린다(`Drop`이 불리지 않는다).
+        Leak,
+    }
+
     struct Pay {
         after: After,
-        recover: bool,
+        recover: Recover,
     }
     impl Request for Pay {
         type Output = &'static str;
@@ -899,15 +907,19 @@ mod recovery {
             next: Next<'a, Pay, String>,
         ) -> BoxFuture<'a, Result<&'static str, String>> {
             Box::pin(async move {
-                if !request.recover {
+                let recover = request.recover;
+                if recover == Recover::No {
                     return next.run(request).await;
                 }
-                let mut rest = pin!(next.run(request));
+                let mut rest = next.run(request);
                 let first = std::future::poll_fn(|cx| {
                     let poll = AssertUnwindSafe(|| rest.as_mut().poll(cx));
                     Poll::Ready(catch_unwind(poll))
                 })
                 .await;
+                if recover == Recover::Leak {
+                    std::mem::forget(rest);
+                }
                 match first {
                     Ok(Poll::Ready(Ok(output))) => Ok(output),
                     Ok(Poll::Ready(Err(_)) | Poll::Pending) | Err(_) => Ok("fallback"),
@@ -977,7 +989,7 @@ mod recovery {
     }
 
     /// 답, 발행한 이벤트 수, 기록 줄(걸린 시간은 `_`로 바꾼다).
-    fn pay(after: After, recover: bool) -> (Result<&'static str, String>, usize, Vec<String>) {
+    fn pay(after: After, recover: Recover) -> (Result<&'static str, String>, usize, Vec<String>) {
         let root = root();
         let capture = Capture::default();
         let answer = capture.during(|| {
@@ -1005,7 +1017,7 @@ mod recovery {
 
     #[test]
     fn a_passing_pipeline_publishes_and_records_the_request() {
-        let (answer, published, lines) = pay(After::Pass, false);
+        let (answer, published, lines) = pay(After::Pass, Recover::No);
 
         assert_eq!(answer, Ok("paid"));
         assert_eq!(published, 2);
@@ -1014,7 +1026,7 @@ mod recovery {
 
     #[test]
     fn a_rolled_back_request_is_recorded_as_failed() {
-        let (answer, published, lines) = pay(After::RollBack, false);
+        let (answer, published, lines) = pay(After::RollBack, Recover::No);
 
         assert_eq!(answer, Err("rolled back".to_owned()));
         assert_eq!(published, 0);
@@ -1030,7 +1042,7 @@ mod recovery {
 
     #[test]
     fn events_rolled_back_by_an_inner_stage_are_not_published_when_an_outer_stage_recovers() {
-        let (answer, published, lines) = pay(After::RollBack, true);
+        let (answer, published, lines) = pay(After::RollBack, Recover::Yes);
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
@@ -1039,7 +1051,16 @@ mod recovery {
 
     #[test]
     fn events_of_an_inner_stage_dropped_by_an_outer_stage_are_not_published() {
-        let (answer, published, lines) = pay(After::Stall, true);
+        let (answer, published, lines) = pay(After::Stall, Recover::Yes);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+    }
+
+    #[test]
+    fn events_of_an_inner_stage_leaked_by_an_outer_stage_are_not_published() {
+        let (answer, published, lines) = pay(After::Stall, Recover::Leak);
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
@@ -1048,7 +1069,7 @@ mod recovery {
 
     #[test]
     fn events_of_an_inner_stage_that_panicked_are_not_published() {
-        let (answer, published, lines) = pay(After::Panic, true);
+        let (answer, published, lines) = pay(After::Panic, Recover::Yes);
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
@@ -1063,7 +1084,7 @@ mod recovery {
         let answer = capture.during(|| {
             pollster::block_on(Misplaced::new(root.clone(), ()).dispatch(Pay {
                 after: After::RollBack,
-                recover: true,
+                recover: Recover::Yes,
             }))
         });
 
@@ -1096,7 +1117,9 @@ mod recovery {
 
 /// `events outbox;` 모드. Command는 `NoEvents`, 커밋 단위가 상태와 이벤트를 함께 쓴다.
 mod outbox {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
 
     use mediator::{
         BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx, HandleCommand,
@@ -1127,6 +1150,7 @@ mod outbox {
     pub struct Store {
         state: Mutex<StoreState>,
         pub fail_next_mark: Mutex<bool>,
+        pub fail_next_pending: Mutex<bool>,
     }
     /// DB의 아웃박스 행처럼 글자와 숫자만 담는다. 요청 이름은 `String`으로 돌아온다.
     struct Row {
@@ -1163,6 +1187,9 @@ mod outbox {
     impl Outbox<Opened, Cx> for Store {
         type Error = String;
         fn pending(&self, max: usize) -> PendingRows<'_, Opened, Cx, String> {
+            if std::mem::take(&mut *self.fail_next_pending.lock().expect("flag")) {
+                return Box::pin(async { Err("disk unreadable".to_owned()) });
+            }
             let state = self.state.lock().expect("store");
             let pending = state
                 .outbox
@@ -1203,8 +1230,14 @@ mod outbox {
 
     pub struct CountOpened {
         log: Log,
-        /// 이 계좌 번호의 이벤트를 한 번 실패한다.
-        fail_once: Mutex<Option<u32>>,
+        /// 이 계좌 번호의 이벤트에서 한 번 일으킬 문제.
+        trouble_once: Mutex<Option<(u32, Trouble)>>,
+    }
+    #[derive(Clone, Copy)]
+    enum Trouble {
+        Fail,
+        Panic,
+        Stall,
     }
     impl On<Opened, Cx, String> for CountOpened {
         fn on<'a>(
@@ -1213,12 +1246,19 @@ mod outbox {
             cx: &'a EventCx<Cx>,
         ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
-                let mut fail = self.fail_once.lock().expect("flag");
-                if *fail == Some(event.0) {
-                    *fail = None;
-                    return Err("projection store down".to_owned());
+                let trouble = self
+                    .trouble_once
+                    .lock()
+                    .expect("flag")
+                    .take_if(|(id, _)| *id == event.0);
+                match trouble {
+                    Some((_, Trouble::Fail)) => return Err("projection store down".to_owned()),
+                    Some((_, Trouble::Panic)) => {
+                        std::panic::resume_unwind(Box::new("handler panicked"))
+                    }
+                    Some((_, Trouble::Stall)) => std::future::pending().await,
+                    None => {}
                 }
-                drop(fail);
                 self.log
                     .push(format!("opened {} via {}", event.0, cx.cause()));
                 Ok(())
@@ -1252,7 +1292,7 @@ mod outbox {
             }),
             count: Arc::new(CountOpened {
                 log: log.clone(),
-                fail_once: Mutex::new(None),
+                trouble_once: Mutex::new(None),
             }),
         });
         (log, store, root)
@@ -1307,7 +1347,7 @@ mod outbox {
         for id in 1..=3 {
             pollster::block_on(accounts.dispatch(Open { id })).unwrap();
         }
-        *root.count.fail_once.lock().unwrap() = Some(2);
+        *root.count.trouble_once.lock().unwrap() = Some((2, Trouble::Fail));
 
         let capture = Capture::default();
         let first = capture.during(|| pollster::block_on(relay_outbox(&*store, &*root, 10)));
@@ -1331,5 +1371,55 @@ mod outbox {
                 "opened 3 via acct.open"
             ]
         );
+    }
+
+    /// 계좌 1, 2, 3을 연 세상.
+    fn three_opened() -> (Log, Arc<Store>, Arc<Root>) {
+        let (log, store, root) = world();
+        let accounts = Accounts::new(root.clone(), ());
+        for id in 1..=3 {
+            pollster::block_on(accounts.dispatch(Open { id })).unwrap();
+        }
+        (log, store, root)
+    }
+
+    #[test]
+    fn a_relay_takes_at_most_max_rows_and_the_next_one_continues() {
+        let (log, store, root) = three_opened();
+
+        let relays = [(); 3].map(|()| pollster::block_on(relay_outbox(&*store, &*root, 2)));
+
+        assert_eq!(relays, [Ok(2), Ok(1), Ok(0)]);
+        assert_eq!(log.lines().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_read_is_returned_and_delivers_nothing() {
+        let (log, store, root) = three_opened();
+        *store.fail_next_pending.lock().unwrap() = true;
+
+        let failed = pollster::block_on(relay_outbox(&*store, &*root, 10));
+
+        assert_eq!(failed, Err("disk unreadable".to_owned()));
+        assert!(log.lines().is_empty());
+    }
+
+    #[test]
+    fn a_relay_that_panics_or_is_dropped_redelivers_the_batch_from_its_start() {
+        for trouble in [Trouble::Panic, Trouble::Stall] {
+            let (log, store, root) = three_opened();
+            *root.count.trouble_once.lock().unwrap() = Some((2, trouble));
+
+            let mut relay = Box::pin(relay_outbox(&*store, &*root, 10));
+            let mut cx = Context::from_waker(Waker::noop());
+            let first = catch_unwind(AssertUnwindSafe(|| relay.as_mut().poll(&mut cx)));
+            assert!(matches!(first, Err(_) | Ok(Poll::Pending)));
+            drop(relay);
+            let second = pollster::block_on(relay_outbox(&*store, &*root, 10));
+
+            assert_eq!(second, Ok(3));
+            let opened = ["1", "1", "2", "3"].map(|id| format!("opened {id} via acct.open"));
+            assert_eq!(log.lines(), opened);
+        }
     }
 }
