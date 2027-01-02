@@ -22,8 +22,8 @@ PR 전에 통과시킨다. Linux와 macOS에서는 `pwsh scripts/check.ps1`이�
 
 ## 일하는 방식
 
-- 고침은 실패하는 시험부터 쓴다. 동작 시험은 `tests/`에 두고 `pollster::block_on`으로 돌린다. 컴파일되지 않아야 하는 것은 `mediator!`의 `compile_fail` 문서 시험에 둔다.
-- 안정판 rustdoc은 `compile_fail,E0271`의 오류 코드를 비교하지 않고 컴파일 실패만 본다. 그래서 `scripts/check.ps1`이 마지막 단계에서만 `RUSTC_BOOTSTRAP=1`을 켜고 문서 시험을 한 번 더 돌려 코드까지 맞는지 본다.
+- 고침은 실패하는 시험부터 쓴다. 동작 시험은 `tests/`에 두고 `pollster::block_on`으로 돌린다. 컴파일되지 않아야 하는 것은 `src/compile_fail.rs`의 `compile_fail` 문서 시험에 둔다.
+- 안정판 rustdoc은 `compile_fail,E0277`의 오류 코드를 비교하지 않고 컴파일 실패만 본다. 그래서 `scripts/check.ps1`이 마지막 단계에서만 `RUSTC_BOOTSTRAP=1`을 켜고 문서 시험을 한 번 더 돌려 코드까지 맞는지 본다.
 - 최소 수정. 요청 밖 정리·추상화는 넣지 않는다.
 - 기본 브랜치에 직접 push하지 않는다. 변경은 PR로 올린다.
 - 임시 파일은 `./.tmp/`에만 두고, 비밀값은 커밋하지 않는다.

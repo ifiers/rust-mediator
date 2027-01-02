@@ -13,6 +13,8 @@
 //! 처리기를 아무 실행기로나 돌릴 수 있다(시험은 `pollster::block_on`). 배달 작업(task)은 조립 층이 만든다.
 
 mod behavior;
+#[cfg(doctest)]
+mod compile_fail;
 mod error;
 mod events;
 mod macros;
@@ -44,10 +46,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[doc(hidden)]
 pub mod __private {
     pub use di::Provide;
-    pub use std::{any::type_name, boxed::Box, sync::Arc, vec::Vec};
-    pub use tracing;
+    pub use std::{boxed::Box, sync::Arc, vec::Vec};
 
-    pub use crate::events::{Held, envelopes};
+    pub use crate::events::{Held, envelopes, handler_failed};
 }
 
 /// README의 예를 문서 시험으로 컴파일하고 돌린다.

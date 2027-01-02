@@ -15,4 +15,5 @@
 알려진 문제:
 
 - Command가 내는 이벤트 타입에 `event` 줄이 없어도 `mediator!` 선언은 컴파일된다. 배달하는 코드가 컨테이너에 그 이벤트의 `Fanout`을 요구할 때 컴파일 오류로 드러난다.
+- `events after_commit;` 모드에서는 이벤트가 없는 Command(`type Event = NoEvents;`)가 하나라도 있으면 `dyn Publish<NoEvents, 맥락>`도 컨테이너에 등록해야 컴파일된다. 아무것도 하지 않는 구현을 등록하면 된다(불리지 않는다).
 - `mediator!` 선언이 120줄쯤을 넘으면 "recursion limit reached"로 컴파일되지 않는다. 쓰는 crate의 맨 위에 `#![recursion_limit = "256"]`을 적으면 된다.

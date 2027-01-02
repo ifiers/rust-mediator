@@ -38,60 +38,13 @@
 /// - 단계가 그 요청을 처리할 수 없음(예: 앱 권한 단계가 요구하는 트레이트가 없는 요청): `Behavior<..>` 없음.
 /// - 아웃박스 모드에 이벤트를 내는 Command: `<C as Command>::Event == NoEvents` 아님.
 /// - 같은 요청·이벤트를 두 줄에: impl 겹침. `context`·`error`·`events`·`pipeline` 두 번, `context`·`error`
-///   없음, `events`에 `after_commit`·`outbox`가 아닌 것: 매크로 오류.
+///   없음, `events`에 `after_commit`·`outbox`가 아닌 것, `[..]`가 아닌 `pipeline`: 매크로 오류.
 ///
 /// 머리 줄에 붙인 속성과 문서 주석은 구조체에만 붙는다. 조건부로 선언하려면 매크로 호출 앞에
 /// `#[cfg(..)]`를 적는다.
 ///
 /// Command가 내는 이벤트 타입의 `event` 줄이 없는 것은 여기서 잡히지 않는다. 배달하는 코드가
 /// 컨테이너에 `Fanout<E, Ctx>`를 요구할 때 컴파일 오류가 된다.
-///
-/// 아웃박스 모드에 이벤트를 내는 Command를 올리면 컴파일되지 않는다:
-///
-/// ```compile_fail,E0271
-/// use mediator::{BoxFuture, Command, CommandResult, Committed, HandleCommand, Request, RequestCx};
-///
-/// struct Ping;
-/// impl Request for Ping {
-///     type Output = ();
-///     const NAME: &'static str = "test.ping";
-/// }
-/// impl Command for Ping {
-///     type Event = u32; // NoEvents가 아니다
-/// }
-/// struct PingHandler;
-/// impl HandleCommand<Ping, (), String> for PingHandler {
-///     fn handle<'a>(
-///         &'a self,
-///         _: Ping,
-///         _: &'a RequestCx<()>,
-///     ) -> BoxFuture<'a, CommandResult<Ping, String>> {
-///         Box::pin(async { Ok(Committed::new((), vec![1])) })
-///     }
-/// }
-/// mediator::container! { struct Root { ping: PingHandler } }
-/// mediator::mediator! {
-///     mediator M for Root;
-///     context ();
-///     error String;
-///     events outbox;
-///     command Ping => PingHandler;
-/// }
-/// fn main() {}
-/// ```
-///
-/// `events` 줄에 없는 모드를 적어도 컴파일되지 않는다:
-///
-/// ```compile_fail
-/// struct Root;
-/// mediator::mediator! {
-///     mediator M for Root;
-///     context ();
-///     error String;
-///     events after_comit; // 오타
-/// }
-/// fn main() {}
-/// ```
 #[macro_export]
 macro_rules! mediator {
     (
@@ -214,11 +167,11 @@ macro_rules! __mediator_lines {
         $meta:tt $vis:tt $name:tt $root:tt
         context $context:tt error $error:tt events $events:tt pipeline []
         commands $commands:tt queries $queries:tt evs $evs:tt
-        rest [pipeline $stages:tt; $($rest:tt)*]
+        rest [pipeline [$($stage:ty),* $(,)?]; $($rest:tt)*]
     ) => {
         $crate::__mediator_lines! {
             $meta $vis $name $root
-            context $context error $error events $events pipeline [$stages]
+            context $context error $error events $events pipeline [[$($stage),*]]
             commands $commands queries $queries evs $evs
             rest [$($rest)*]
         }
@@ -372,6 +325,11 @@ macro_rules! __mediator_emit {
                         );
                         let cx = &cx;
                         let root: &$root = &self.root;
+                        // Query는 이벤트가 없다: 늘 비어 있다.
+                        let held = $crate::__private::Held::<$crate::NoEvents>::new(
+                            <$query as $crate::Request>::NAME,
+                        );
+                        let held = &held;
                         let handler = $crate::__private::Provide::<$query_handler>::provide(root);
                         let last = $crate::Next::new(move |request: $query| {
                             let fut: $crate::BoxFuture<'_, _> = $crate::__private::Box::pin(async move {
@@ -382,7 +340,9 @@ macro_rules! __mediator_emit {
                             });
                             fut
                         });
-                        $crate::__pipeline!(root, cx, request, last, $query, $who, $err, $pipeline)
+                        $crate::__pipeline!(
+                            root, cx, held, request, last, $query, $who, $err, $pipeline
+                        )
                     })
                 }
             }
@@ -406,15 +366,8 @@ macro_rules! __mediator_emit {
                                 )
                                 .await
                             {
-                                $crate::__private::tracing::warn!(
-                                    handler = $crate::__private::type_name::<$event_handler>(),
-                                    event = $crate::__private::type_name::<$event>(),
-                                    cause = envelope.cx.cause(),
-                                    %error,
-                                    "event handler failed",
-                                );
-                                delivery.record_failure(
-                                    $crate::__private::type_name::<$event_handler>(),
+                                $crate::__private::handler_failed::<$event_handler, _, _>(
+                                    &mut delivery, envelope, &error,
                                 );
                             }
                         )*
@@ -478,9 +431,9 @@ macro_rules! __mediator_command {
                         fut
                     });
                     let output = $crate::__pipeline!(
-                        root, cx, request, last, $command, $who, $err, $pipeline
+                        root, cx, held, request, last, $command, $who, $err, $pipeline
                     )?;
-                    // 가장 바깥 단계까지 Ok로 끝났다. 여기서부터 await가 없다: 넘기는 길에
+                    // 모든 단계가 Ok로 끝났다. 여기서부터 await가 없다: 넘기는 길에
                     // 미래값이 버려질 틈이 없다.
                     $crate::__mediator_publish!($mode, root, $who, $command, held.take(), cx);
                     ::core::result::Result::Ok(output)
@@ -527,26 +480,39 @@ macro_rules! __mediator_publish {
 
 /// 파이프라인 단계를 바깥부터 감고 끝까지 `await`한 값(답)이 되는 식. `async` 블록 안에서만 쓴다.
 ///
+/// - 단계가 `Ok`로 끝나지 못하면 `held`에 잡아 둔 이벤트를 버린다.
 /// - 단계 목록을 `[..]` 토큰 하나로 받는다(요청 반복 안에서 단계 반복을 펼칠 수 없어서).
 /// - 단계를 꺼내고, `next`를 만들고, `await`하는 것을 한 블록에 둔다. [`Next`](crate::Next)는 수명에
 ///   불변이라, 블록 밖에서 만든 `next`는 블록 안에서 빌린 단계와 수명을 맞출 수 없다.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pipeline {
-    ($root:expr, $cx:expr, $request:expr, $last:expr, $req:ty, $who:ty, $err:ty, []) => {
+    (
+        $root:expr, $cx:expr, $held:expr, $request:expr, $last:expr,
+        $req:ty, $who:ty, $err:ty, []
+    ) => {
         $last.run($request).await
     };
     (
-        $root:expr, $cx:expr, $request:expr, $last:expr, $req:ty, $who:ty, $err:ty,
-        [$first:ty $(, $rest:ty)* $(,)?]
+        $root:expr, $cx:expr, $held:expr, $request:expr, $last:expr,
+        $req:ty, $who:ty, $err:ty, [$first:ty $(, $rest:ty)* $(,)?]
     ) => {{
         let behavior = $crate::__private::Provide::<$first>::provide($root);
         let next = $crate::Next::new(move |request: $req| {
             let fut: $crate::BoxFuture<'_, _> = $crate::__private::Box::pin(async move {
-                $crate::__pipeline!($root, $cx, request, $last, $req, $who, $err, [$($rest),*])
+                $crate::__pipeline!(
+                    $root, $cx, $held, request, $last, $req, $who, $err, [$($rest),*]
+                )
             });
             fut
         });
-        <$first as $crate::Behavior<$req, $who, $err>>::around(&*behavior, $request, $cx, next).await
+        let stage = $held.stage();
+        let result =
+            <$first as $crate::Behavior<$req, $who, $err>>::around(&*behavior, $request, $cx, next)
+                .await;
+        if result.is_ok() {
+            stage.passed();
+        }
+        result
     }};
 }

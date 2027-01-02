@@ -6,6 +6,7 @@
 //!
 //! 배달 작업(큐에서 꺼내 `Fanout`을 부르는 task)은 런타임이 필요해 조립 층에 둔다.
 
+use std::any::type_name;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
@@ -21,6 +22,9 @@ pub trait Event: Send + Sync + 'static {}
 impl<T: Send + Sync + 'static> Event for T {}
 
 /// 이벤트가 없는 Command의 이벤트 타입. 값이 없는 enum이라 `Vec<NoEvents>`는 늘 비어 있다.
+///
+/// `events after_commit;` 모드에서는 이벤트가 없는 Command도 발행 포트를 요구한다. 아무것도 하지 않는
+/// `Publish<NoEvents, Ctx>` 구현을 컨테이너에 `dyn Publish<NoEvents, Ctx>`로 등록한다(불리지 않는다).
 ///
 /// `events outbox;` 모드 미디에이터는 모든 Command가 이것을 쓰도록 컴파일 시점에 검사한다.
 /// 그 앱은 커밋 단위(아웃박스 행, 액터 틱)가 이벤트를 넘기므로 미디에이터와 이중 발행할 수 없다.
@@ -118,11 +122,24 @@ impl Delivery {
     pub fn failed(&self) -> &[&'static str] {
         &self.failed
     }
+}
 
-    #[doc(hidden)]
-    pub fn record_failure(&mut self, handler: &'static str) {
-        self.failed.push(handler);
-    }
+/// 처리기 `H`의 실패를 기록하고 결과에 남긴다. 미디에이터 매크로만 쓴다.
+#[doc(hidden)]
+pub fn handler_failed<H, E, Ctx>(
+    delivery: &mut Delivery,
+    envelope: &Envelope<E, Ctx>,
+    error: &dyn fmt::Display,
+) {
+    let handler = type_name::<H>();
+    tracing::warn!(
+        handler,
+        event = type_name::<E>(),
+        cause = envelope.cx.cause(),
+        %error,
+        "event handler failed",
+    );
+    delivery.failed.push(handler);
 }
 
 /// 아웃박스에서 꺼낸 한 줄: 순번과 봉투.
@@ -132,11 +149,17 @@ pub type OutboxRow<E, Ctx> = (u64, Envelope<E, Ctx>);
 pub type PendingRows<'a, E, Ctx, Err> = BoxFuture<'a, Result<Vec<OutboxRow<E, Ctx>>, Err>>;
 
 /// 커밋과 같은 단위(트랜잭션)에 쓴 이벤트를 배달 쪽이 꺼내 가는 포트(트랜잭셔널 아웃박스).
+///
+/// [`relay_outbox`]는 배달한 줄을 낱낱이 알리지 않고 마지막 순번 하나로 표시한다. 그래서 내준 줄보다
+/// 앞 순번이 나중에 나타나면 안 된다. DB 시퀀스는 커밋 전에 번호를 매기므로, 앞 번호를 받은 트랜잭션이
+/// 뒤 번호보다 늦게 커밋할 수 있다. 구현이 다음 가운데 하나로 막는다: 번호를 매기고 커밋할 때까지 한
+/// 번에 한 트랜잭션만 쓰게 하거나, 아직 끝나지 않은 트랜잭션의 앞 순번이 있으면 그 뒤를 내주지 않는다.
 pub trait Outbox<E: Event, Ctx>: Send + Sync {
     /// 저장소 오류.
     type Error: fmt::Display + Send;
 
-    /// 아직 배달 표시를 하지 않은 이벤트를 순번 차례로 `max`개까지.
+    /// 아직 배달 표시를 하지 않은 이벤트를 순번 차례로 `max`개까지. 내준 줄보다 앞 순번은 그 뒤에
+    /// 새로 나타나지 않아야 한다(나타나면 배달되지 않은 채 표시되어 잃는다).
     fn pending(&self, max: usize) -> PendingRows<'_, E, Ctx, Self::Error>;
 
     /// 순번 `up_to`까지 배달했다고 표시한다.
@@ -185,12 +208,11 @@ where
 
 /// 처리기가 커밋하고 돌려준 이벤트를 파이프라인이 끝날 때까지 잡아 두는 자리. 미디에이터 매크로만 쓴다.
 ///
-/// 파이프라인이 끝나기 전에 미래값이 버려지거나 파이프라인이 `Err`로 끝나 넘기지 못하면, 버린 이벤트
-/// 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
+/// 단계마다 [`Held::stage`]로 지켜보다가 하나라도 `Ok`로 끝나지 못하면 잡아 둔 이벤트를 버린다.
 #[doc(hidden)]
 pub struct Held<E> {
     request: &'static str,
-    events: Mutex<Option<Vec<E>>>,
+    events: Mutex<Vec<E>>,
 }
 
 impl<E> Held<E> {
@@ -198,38 +220,57 @@ impl<E> Held<E> {
     pub fn new(request: &'static str) -> Self {
         Self {
             request,
-            events: Mutex::new(None),
+            events: Mutex::new(Vec::new()),
         }
     }
 
     #[doc(hidden)]
     pub fn hold(&self, events: Vec<E>) {
-        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = events;
     }
 
     #[doc(hidden)]
     pub fn take(&self) -> Vec<E> {
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default()
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// 단계 하나를 부르기 전에 만든다.
+    #[doc(hidden)]
+    pub fn stage(&self) -> Stage<'_, E> {
+        Stage {
+            held: self,
+            passed: false,
+        }
     }
 }
 
-impl<E> Drop for Held<E> {
+/// 도는 중인 단계 하나. [`Stage::passed`]를 부르지 않고 버려지면(단계가 `Err`, 미래값이 버려짐, panic)
+/// 잡아 둔 이벤트를 버리고 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
+/// 바깥 단계가 그 실패를 `Ok`로 바꿔도 되돌려진 이벤트는 나가지 않는다.
+#[doc(hidden)]
+pub struct Stage<'a, E> {
+    held: &'a Held<E>,
+    passed: bool,
+}
+
+impl<E> Stage<'_, E> {
+    #[doc(hidden)]
+    pub fn passed(mut self) {
+        self.passed = true;
+    }
+}
+
+impl<E> Drop for Stage<'_, E> {
     fn drop(&mut self) {
-        let left = self
-            .events
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .map_or(0, |events| events.len());
-        if left > 0 {
+        if self.passed {
+            return;
+        }
+        let dropped = self.held.take().len();
+        if dropped > 0 {
             tracing::warn!(
-                request = self.request,
-                dropped = left,
-                "committed events were not published: the request did not finish its pipeline"
+                request = self.held.request,
+                dropped,
+                "committed events were not published: a pipeline stage failed or the request was dropped"
             );
         }
     }
