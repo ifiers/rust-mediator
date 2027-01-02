@@ -25,17 +25,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows는 README의 명령처럼 Windows PowerShell 5.1로 돌린다.
+        include:
+          - { os: ubuntu-latest, shell: pwsh }
+          - { os: windows-latest, shell: powershell }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       # rust-toolchain.toml의 버전과 rustfmt·clippy를 받는다(러너에 rustup이 있다).
       - name: toolchain
+        shell: bash
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: check
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./scripts/check.ps1 -Tag $env:RELEASE_TAG

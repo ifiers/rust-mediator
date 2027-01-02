@@ -871,6 +871,24 @@ mod recovery {
         }
     }
 
+    /// 안쪽이 `Ok`면 커밋한다.
+    #[derive(Default)]
+    struct Commit(AtomicUsize);
+    impl Behavior<Pay, (), String> for Commit {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                let output = next.run(request).await?;
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(output)
+            })
+        }
+    }
+
     /// 안쪽이 `Err`거나 바로 끝나지 않거나(제한 시간) panic하면 저장해 둔 답으로 `Ok`를 돌려준다.
     struct Fallback;
     impl Behavior<Pay, (), String> for Fallback {
@@ -918,6 +936,7 @@ mod recovery {
             tracing: TracingBehavior,
             fallback: Fallback,
             transaction: Transaction,
+            commit: Commit,
             pay: PayHandler,
             broken: Broken,
             published: Published,
@@ -934,12 +953,22 @@ mod recovery {
         event Paid => [Broken];
     }
 
+    // 실패를 Ok로 바꾸는 단계를 커밋하는 단계의 안쪽에 잘못 둔 모양.
+    mediator::mediator! {
+        mediator Misplaced for Root;
+        context ();
+        error String;
+        pipeline [Commit, Fallback, Transaction];
+        command Pay => PayHandler;
+    }
+
     fn root() -> Arc<Root> {
         let published = Arc::new(Published::default());
         Arc::new(Root {
             tracing: Arc::new(TracingBehavior),
             fallback: Arc::new(Fallback),
             transaction: Arc::new(Transaction),
+            commit: Arc::new(Commit::default()),
             pay: Arc::new(PayHandler),
             broken: Arc::new(Broken),
             published: published.clone(),
@@ -1024,6 +1053,24 @@ mod recovery {
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
         assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+    }
+
+    #[test]
+    fn a_recovering_stage_inside_the_committing_stage_loses_the_events_but_is_recorded() {
+        let root = root();
+        let capture = Capture::default();
+
+        let answer = capture.during(|| {
+            pollster::block_on(Misplaced::new(root.clone(), ()).dispatch(Pay {
+                after: After::RollBack,
+                recover: true,
+            }))
+        });
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(root.commit.0.load(Ordering::SeqCst), 1);
+        assert_eq!(root.published.0.load(Ordering::SeqCst), 0);
+        assert_eq!(capture.lines(), [NOT_PUBLISHED]);
     }
 
     #[test]
