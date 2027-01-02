@@ -2,6 +2,7 @@
 //!
 //! - `bank`: 앱이 정한 맥락(`Caller`)·오류(`AppError`)·권한 단계(`PolicyBehavior`), `events after_commit`.
 //! - `custom`: 다른 앱 신원(기기 + 허가)과 오류. 커널을 고치지 않고 `context`·`error` 줄로만 바꾼다.
+//! - `recovery`: 안쪽 단계의 실패를 바깥 단계가 `Ok`로 바꾸는 파이프라인과, 기록 줄.
 //! - `outbox`: `events outbox` 모드. 커밋 단위가 아웃박스에 쓰고 `relay_outbox`가 배달한다.
 //!
 //! 맥락·오류·권한 타입은 모두 시험(= 앱) 코드에 있다. 커널에는 없다.
@@ -50,7 +51,8 @@ impl tracing::Subscriber for Capture {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut fields = Fields(format!("{} ", event.metadata().level()));
+        let meta = event.metadata();
+        let mut fields = Fields(format!("{} {} ", meta.level(), meta.target()));
         event.record(&mut fields);
         self.0.lock().expect("capture lock").push(fields.0);
     }
@@ -770,6 +772,237 @@ mod custom {
     }
 }
 
+/// 안쪽 단계가 실패하거나 끝나지 못했는데 바깥 단계가 `Ok`로 답하는 파이프라인. 기록 줄의 문구와
+/// 필드도 여기서 통째로 본다.
+mod recovery {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
+    use mediator::{
+        Behavior, BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx,
+        Fanout, HandleCommand, Next, On, Publish, Request, RequestCx, TracingBehavior,
+    };
+
+    use super::Capture;
+
+    /// 처리기 뒤에서 안쪽 단계가 하는 일.
+    #[derive(Clone, Copy)]
+    enum After {
+        Pass,
+        RollBack,
+        Stall,
+    }
+
+    struct Pay {
+        after: After,
+        recover: bool,
+    }
+    impl Request for Pay {
+        type Output = &'static str;
+        const NAME: &'static str = "test.pay";
+    }
+    impl Command for Pay {
+        type Event = Paid;
+    }
+    struct Paid;
+
+    struct PayHandler;
+    impl HandleCommand<Pay, (), String> for PayHandler {
+        fn handle<'a>(
+            &'a self,
+            _: Pay,
+            _: &'a RequestCx<()>,
+        ) -> BoxFuture<'a, CommandResult<Pay, String>> {
+            Box::pin(async { Ok(Committed::new("paid", vec![Paid, Paid])) })
+        }
+    }
+
+    /// 트랜잭션 단계: 처리기 뒤에 커밋하거나, 되돌리거나, 커밋 전에 멈춘다.
+    struct Transaction;
+    impl Behavior<Pay, (), String> for Transaction {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                let after = request.after;
+                let output = next.run(request).await?;
+                match after {
+                    After::Pass => Ok(output),
+                    After::RollBack => Err("rolled back".to_owned()),
+                    After::Stall => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    /// 안쪽이 `Err`거나 바로 끝나지 않으면(제한 시간) 저장해 둔 답으로 `Ok`를 돌려준다.
+    struct Fallback;
+    impl Behavior<Pay, (), String> for Fallback {
+        fn around<'a>(
+            &'a self,
+            request: Pay,
+            _: &'a RequestCx<()>,
+            next: Next<'a, Pay, String>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move {
+                if !request.recover {
+                    return next.run(request).await;
+                }
+                let mut rest = pin!(next.run(request));
+                let first = std::future::poll_fn(|cx| Poll::Ready(rest.as_mut().poll(cx))).await;
+                match first {
+                    Poll::Ready(Ok(output)) => Ok(output),
+                    Poll::Ready(Err(_)) | Poll::Pending => Ok("fallback"),
+                }
+            })
+        }
+    }
+
+    struct Broken;
+    impl On<Paid, (), String> for Broken {
+        fn on<'a>(&'a self, _: &'a Paid, _: &'a EventCx<()>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("listener broke".to_owned()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct Published(AtomicUsize);
+    impl Publish<Paid, ()> for Published {
+        fn publish(&self, events: Vec<Envelope<Paid, ()>>) {
+            self.0.fetch_add(events.len(), Ordering::SeqCst);
+        }
+    }
+
+    mediator::container! {
+        struct Root {
+            tracing: TracingBehavior,
+            fallback: Fallback,
+            transaction: Transaction,
+            pay: PayHandler,
+            broken: Broken,
+            published: Published,
+            publish: dyn Publish<Paid, ()>,
+        }
+    }
+
+    mediator::mediator! {
+        mediator Shop for Root;
+        context ();
+        error String;
+        pipeline [TracingBehavior, Fallback, Transaction];
+        command Pay => PayHandler;
+        event Paid => [Broken];
+    }
+
+    fn root() -> Arc<Root> {
+        let published = Arc::new(Published::default());
+        Arc::new(Root {
+            tracing: Arc::new(TracingBehavior),
+            fallback: Arc::new(Fallback),
+            transaction: Arc::new(Transaction),
+            pay: Arc::new(PayHandler),
+            broken: Arc::new(Broken),
+            published: published.clone(),
+            publish: published,
+        })
+    }
+
+    /// 답, 발행한 이벤트 수, 기록 줄(걸린 시간은 `_`로 바꾼다).
+    fn pay(after: After, recover: bool) -> (Result<&'static str, String>, usize, Vec<String>) {
+        let root = root();
+        let capture = Capture::default();
+        let answer = tracing::subscriber::with_default(capture.clone(), || {
+            pollster::block_on(Shop::new(root.clone(), ()).dispatch(Pay { after, recover }))
+        });
+        let lines = capture.lines();
+        let lines = lines.iter().map(|line| hide_elapsed(line)).collect();
+        (answer, root.published.0.load(Ordering::SeqCst), lines)
+    }
+
+    fn hide_elapsed(line: &str) -> String {
+        line.split(' ')
+            .map(|word| match word.split_once("elapsed_us=") {
+                Some(_) => "elapsed_us=_",
+                None => word,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const NOT_PUBLISHED: &str = "WARN mediator::events message=committed events were not published: \
+         a pipeline stage failed or the request was dropped request=\"test.pay\" dropped=2 ";
+    const OK: &str = "INFO mediator::behavior message=request ok elapsed_us=_ ";
+
+    #[test]
+    fn a_passing_pipeline_publishes_and_records_the_request() {
+        let (answer, published, lines) = pay(After::Pass, false);
+
+        assert_eq!(answer, Ok("paid"));
+        assert_eq!(published, 2);
+        assert_eq!(lines, [OK]);
+    }
+
+    #[test]
+    fn a_rolled_back_request_is_recorded_as_failed() {
+        let (answer, published, lines) = pay(After::RollBack, false);
+
+        assert_eq!(answer, Err("rolled back".to_owned()));
+        assert_eq!(published, 0);
+        assert_eq!(
+            lines,
+            [
+                NOT_PUBLISHED,
+                "WARN mediator::behavior message=request failed elapsed_us=_ error=rolled back ",
+            ]
+        );
+    }
+
+    #[test]
+    fn events_rolled_back_by_an_inner_stage_are_not_published_when_an_outer_stage_recovers() {
+        let (answer, published, lines) = pay(After::RollBack, true);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [NOT_PUBLISHED, OK]);
+    }
+
+    #[test]
+    fn events_of_an_inner_stage_dropped_by_an_outer_stage_are_not_published() {
+        let (answer, published, lines) = pay(After::Stall, true);
+
+        assert_eq!(answer, Ok("fallback"));
+        assert_eq!(published, 0);
+        assert_eq!(lines, [NOT_PUBLISHED, OK]);
+    }
+
+    #[test]
+    fn a_failed_event_handler_is_recorded_by_this_crate() {
+        let capture = Capture::default();
+        let root = root();
+        let envelope = Envelope::new(Paid, EventCx::new((), "test.pay"));
+
+        let delivery = tracing::subscriber::with_default(capture.clone(), || {
+            pollster::block_on(root.fanout(&envelope))
+        });
+
+        let handler = std::any::type_name::<Broken>();
+        let event = std::any::type_name::<Paid>();
+        assert_eq!(delivery.failed(), [handler]);
+        assert_eq!(
+            capture.lines(),
+            [format!(
+                "WARN mediator::events message=event handler failed handler=\"{handler}\" \
+                 event=\"{event}\" cause=\"test.pay\" error=listener broke "
+            )]
+        );
+    }
+}
+
 /// `events outbox;` 모드. Command는 `NoEvents`, 커밋 단위가 상태와 이벤트를 함께 쓴다.
 mod outbox {
     use std::sync::{Arc, Mutex};
@@ -779,7 +1012,7 @@ mod outbox {
         NoEvents, On, Outbox, OutboxRow, PendingRows, Request, RequestCx, relay_outbox,
     };
 
-    use super::Log;
+    use super::{Capture, Log};
 
     /// 이 앱은 맥락이 필요 없다: 단위 타입.
     type Cx = ();
@@ -968,9 +1201,20 @@ mod outbox {
         }
         *root.count.fail_once.lock().unwrap() = Some(2);
 
-        let first = pollster::block_on(relay_outbox(&*store, &*root, 10));
+        let capture = Capture::default();
+        let first = tracing::subscriber::with_default(capture.clone(), || {
+            pollster::block_on(relay_outbox(&*store, &*root, 10))
+        });
         let second = pollster::block_on(relay_outbox(&*store, &*root, 10));
 
+        let handler = std::any::type_name::<CountOpened>();
+        assert_eq!(
+            capture.lines().last().map(String::as_str),
+            Some(&*format!(
+                "WARN mediator::events message=event left pending; the next relay retries it \
+                 seq=2 cause=\"acct.open\" failed=[\"{handler}\"] "
+            ))
+        );
         assert_eq!(first, Ok(1), "delivered 1, stopped at the failed 2");
         assert_eq!(second, Ok(2));
         assert_eq!(
