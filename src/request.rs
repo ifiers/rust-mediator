@@ -127,7 +127,55 @@ impl<Ctx> RequestCx<Ctx> {
 pub type CommandResult<C, E> = Result<Committed<<C as Request>::Output, <C as Command>::Event>, E>;
 
 /// Command 처리기. `Ctx`·`E`는 앱의 요청 맥락·오류 타입. 컨텍스트 크레이트의 처리기는 보통 둘 다
-/// 제네릭으로 두고(`impl<Ctx, E: From<자기 오류>> HandleCommand<C, Ctx, E> for ..`) 앱을 모른다.
+/// 제네릭으로 두고 앱을 모른다. `cx`를 쓰면 `Ctx: Sync`가, [`RequestCx::event_cx`]를 부르면 `Clone`이, 얻은
+/// 맥락을 `await` 너머로 쥐면 `Send`가 필요하다([`BoxFuture`]가 `Send`라서):
+///
+/// ```
+/// use mediator::{
+///     BoxFuture, Command, CommandResult, Committed, EventCx, HandleCommand, Kind, NoEvents, Request,
+///     RequestCx,
+/// };
+///
+/// struct Open;
+/// impl Request for Open {
+///     type Output = ();
+///     const NAME: &'static str = "acct.open";
+/// }
+/// impl Command for Open {
+///     type Event = NoEvents;
+/// }
+///
+/// /// 이 컨텍스트의 오류. 앱의 오류로는 `From`으로 바뀐다.
+/// #[derive(Debug)]
+/// struct StoreDown;
+///
+/// async fn save<Ctx>(cx: EventCx<Ctx>) -> Result<(), StoreDown> {
+///     assert_eq!(cx.cause(), "acct.open");
+///     Ok(())
+/// }
+///
+/// struct OpenHandler;
+/// impl<Ctx, E> HandleCommand<Open, Ctx, E> for OpenHandler
+/// where
+///     Ctx: Clone + Send + Sync,
+///     E: From<StoreDown>,
+/// {
+///     fn handle<'a>(
+///         &'a self,
+///         _: Open,
+///         cx: &'a RequestCx<Ctx>,
+///     ) -> BoxFuture<'a, CommandResult<Open, E>> {
+///         Box::pin(async move {
+///             save(cx.event_cx()).await?;
+///             Ok(Committed::done(()))
+///         })
+///     }
+/// }
+///
+/// let cx = RequestCx::new("app context", Open::NAME, Kind::Command);
+/// let answer: CommandResult<Open, StoreDown> = pollster::block_on(OpenHandler.handle(Open, &cx));
+/// assert!(answer.is_ok());
+/// ```
 pub trait HandleCommand<C: Command, Ctx, E>: Send + Sync + 'static {
     /// 애그리거트를 불러 바꾸고 저장한 뒤 [`Committed`]를 돌려준다. 커밋은 처리기가 하거나 트랜잭션 단계가
     /// 한다.
