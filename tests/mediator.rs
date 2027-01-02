@@ -567,6 +567,13 @@ mod bank {
     }
 
     #[test]
+    fn the_refusal_names_itself() {
+        let refusal = Invalid("name is empty".into());
+
+        assert_eq!(refusal.to_string(), "invalid request: name is empty");
+    }
+
+    #[test]
     fn the_app_policy_stage_uses_the_request_context() {
         let world = World::new();
 
@@ -615,6 +622,8 @@ mod bank {
                 (Kind::Query, "test.balance")
             ]
         );
+        assert_eq!(Kind::Command.as_str(), "command");
+        assert_eq!(Kind::Query.as_str(), "query");
     }
 }
 
@@ -829,6 +838,8 @@ mod recovery {
     enum Recover {
         No,
         Yes,
+        /// 안쪽을 부르지 않고 저장해 둔 답을 돌려준다.
+        Skip,
         /// 끝나지 않은 안쪽 미래값을 버리지 않고 흘린다(`Drop`이 불리지 않는다).
         Leak,
     }
@@ -908,6 +919,9 @@ mod recovery {
         ) -> BoxFuture<'a, Result<&'static str, String>> {
             Box::pin(async move {
                 let recover = request.recover;
+                if recover == Recover::Skip {
+                    return Ok("cached");
+                }
                 if recover == Recover::No {
                     return next.run(request).await;
                 }
@@ -974,6 +988,14 @@ mod recovery {
         command Pay => PayHandler;
     }
 
+    // 단계가 하나도 없는 모양.
+    mediator::mediator! {
+        mediator Bare for Root;
+        context ();
+        error String;
+        command Pay => PayHandler;
+    }
+
     fn root() -> Arc<Root> {
         let published = Arc::new(Published::default());
         Arc::new(Root {
@@ -1021,6 +1043,28 @@ mod recovery {
 
         assert_eq!(answer, Ok("paid"));
         assert_eq!(published, 2);
+        assert_eq!(lines, [SPAN, OK]);
+    }
+
+    #[test]
+    fn a_mediator_without_stages_publishes_after_the_handler() {
+        let root = root();
+
+        let answer = pollster::block_on(Bare::new(root.clone(), ()).dispatch(Pay {
+            after: After::Pass,
+            recover: Recover::No,
+        }));
+
+        assert_eq!(answer, Ok("paid"));
+        assert_eq!(root.published.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_stage_that_answers_without_calling_the_rest_publishes_nothing() {
+        let (answer, published, lines) = pay(After::Pass, Recover::Skip);
+
+        assert_eq!(answer, Ok("cached"));
+        assert_eq!(published, 0);
         assert_eq!(lines, [SPAN, OK]);
     }
 

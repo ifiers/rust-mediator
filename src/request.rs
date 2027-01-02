@@ -1,6 +1,6 @@
 use crate::{BoxFuture, Event, EventCx, Invalid};
 
-/// 요청 종류. 파이프라인 단계와 기록이 쓴다.
+/// 요청 종류. 파이프라인 단계와 기록이 쓴다. 종류가 늘 수 있으므로 `match`에 `_` 가지를 둔다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Kind {
@@ -25,10 +25,13 @@ pub trait Request: Send + 'static {
     /// 처리기가 돌려주는 답.
     type Output: Send + 'static;
     /// 기록·카탈로그에 쓰는 이름. `<컨텍스트>.<동사_목적어>`, 예: `inventory.adjust_stock`.
+    /// 이벤트를 일으킨 요청의 이름([`EventCx::cause`])으로도 쓰여 아웃박스에 저장될 수 있다. 서로 다른 요청의
+    /// 이름이 같아도 컴파일되므로, 겹치지 않는지는 미디에이터의 `CATALOG`로 시험한다.
     const NAME: &'static str;
 
     /// 모양·크기만 본다(빈 값, 범위). 업무 규칙은 애그리거트가 본다.
-    /// [`ValidateBehavior`](crate::ValidateBehavior)가 처리기보다 먼저 부른다.
+    /// [`ValidateBehavior`](crate::ValidateBehavior)가 처리기보다 먼저 부른다. 그 단계를 `pipeline`에 넣지 않으면
+    /// 불리지 않는다.
     fn validate(&self) -> Result<(), Invalid> {
         Ok(())
     }
@@ -206,5 +209,9 @@ pub trait Dispatch<R: Request>: Send + Sync {
 
     /// 파이프라인을 거쳐 처리기를 부른다. Command면 파이프라인이 `Ok`로 끝난 뒤 이벤트를 발행
     /// 포트에 넘기고 답한다(배달은 기다리지 않는다).
+    ///
+    /// Command의 `Err`는 저장되지 않았다는 뜻이 아닐 수 있다: 커밋한 뒤에 도는 단계가 실패했거나, 저장소의 커밋
+    /// 답을 받지 못했을 수 있다([`Behavior`](crate::Behavior)). 다시 보내도 되는 Command는 멱등하게 만든다
+    /// (ADR 0002 결정 9).
     fn dispatch(&self, request: R) -> BoxFuture<'_, Result<R::Output, Self::Error>>;
 }

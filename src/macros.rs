@@ -11,7 +11,7 @@
 /// ```ignore
 /// mediator::mediator! {
 ///     pub mediator AppMediator for Container;
-///     context RequestContext;        // 앱의 요청 맥락 타입(Clone + Send + Sync + 'static)
+///     context RequestContext;        // 앱의 요청 맥락 타입(조건은 아래)
 ///     error AppError;                // 앱의 오류 타입(조건은 아래)
 ///     events after_commit;           // 또는 outbox (기본 after_commit)
 ///     pipeline [TracingBehavior, ValidateBehavior];   // 바깥 → 안 (기본 []). 권한 단계는 앱이 끼운다
@@ -22,6 +22,8 @@
 /// ```
 ///
 /// 타입 조건:
+/// - 맥락: `Clone + Send + Sync + 'static`. 요청마다, 이벤트마다 복제하므로 복제가 싸야 하고(크면 `Arc`에 담는다),
+///   커밋한 뒤에도 복제하므로 `Clone`이 panic하지 않아야 한다.
 /// - 오류: 제공하는 단계를 쓰면 `Send + 'static`, `ValidateBehavior`를 쓰면 `From<Invalid>`, `TracingBehavior`나
 ///   `event` 줄을 쓰면 `Display`.
 /// - 컨테이너: 등록한 타입이 모두 `Send + Sync`.
@@ -40,7 +42,8 @@
 /// - `event` 줄마다 `impl Fanout<E, Ctx> for Container`: 처리기를 선언 순서대로 await,
 ///   실패는 기록하고 다음으로. 배달 작업이 부른다. 컨테이너에 구현하므로, 컨테이너와 맥락이 같은 미디에이터가
 ///   여럿이면 같은 이벤트의 `event` 줄은 그 가운데 한 선언에만 적는다(겹치면 컴파일 오류).
-/// - `AppMediator::CATALOG`: 선언된 Command·Query 이름 목록(시험·문서용). 공개 범위는 머리 줄을 따른다.
+/// - `AppMediator::CATALOG`: 선언된 요청의 종류와 이름 목록(시험·문서용). Command가 먼저이고, 종류 안에서는
+///   선언한 순서다. 공개 범위는 머리 줄을 따른다.
 ///
 /// 컴파일 시점에 잡히는 것:
 /// - 선언하지 않은 요청을 `dispatch`: `AppMediator: Dispatch<R>` 없음.
