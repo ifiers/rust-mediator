@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 One-line check: crate version, cargo fmt --check, cargo clippy -D warnings, cargo test,
-and the doc tests once more with compile_fail error codes checked.
+cargo rustdoc -D warnings, and the doc tests once more with compile_fail error codes checked.
 
 .DESCRIPTION
 Runs, in order, stopping at the first failure:
@@ -9,9 +9,11 @@ Runs, in order, stopping at the first failure:
   cargo fmt -- --check
   cargo clippy --locked --all-targets -- -D warnings
   cargo test --locked
+  cargo rustdoc --locked --lib -- -D warnings
   cargo test --locked --doc   (with RUSTC_BOOTSTRAP=1)
 Stable rustdoc ignores the code in compile_fail,E0277. The last step sets
 RUSTC_BOOTSTRAP=1, for that step only, so a doc test failing for another reason is caught.
+The rustdoc step catches doc links that do not resolve; doc tests only run code blocks.
 Cargo.lock must be current: a dependency change without the updated lock fails here.
 The architecture test (tests/architecture.rs) runs as part of cargo test.
 Exit code is the failing step's exit code, 0 when all pass.
@@ -30,6 +32,7 @@ $steps = @(
     , @('fmt', '--', '--check')
     , @('clippy', '--locked', '--all-targets', '--', '-D', 'warnings')
     , @('test', '--locked')
+    , @('rustdoc', '--locked', '--lib', '--', '-D', 'warnings')
 )
 
 Write-Host '==> check-version.ps1'
@@ -64,5 +67,5 @@ try {
     $env:RUSTC_BOOTSTRAP = $bootstrap
     Pop-Location
 }
-Write-Host 'check: all passed (version, fmt, clippy -D warnings, test, compile_fail codes)'
+Write-Host 'check: all passed (version, fmt, clippy -D warnings, test, rustdoc -D warnings, compile_fail codes)'
 exit 0

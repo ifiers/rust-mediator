@@ -17,7 +17,8 @@ kernel = true
 
 [dependencies]
 di = { git = "https://github.com/ifiers/rust-di", tag = "v0.1.0" }
-tracing = "0.1.44"
+# 기본 기능 attributes는 #[instrument]용 proc-macro(syn 등)를 끌고 온다. 쓰지 않으므로 끈다.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 pollster = "1.0.3"

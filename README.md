@@ -226,7 +226,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
 pwsh scripts/check.ps1
 ```
 
-버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`(문서 시험과 이 README의 예 포함) → 문서 시험 한 번 더(컴파일 실패의 오류 코드 비교)를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
+버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`(문서 시험과 이 README의 예 포함) → `cargo rustdoc -D warnings`(풀리지 않는 문서 링크) → 문서 시험 한 번 더(컴파일 실패의 오류 코드 비교)를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
 
 ## 라이선스
 

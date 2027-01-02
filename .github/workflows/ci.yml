@@ -1,4 +1,4 @@
-# scripts/check.ps1(버전, fmt, clippy, 시험, 구조 검사)을 Linux·Windows에서 돌린다.
+# scripts/check.ps1(버전, fmt, clippy, 시험, 구조 검사, rustdoc)을 Linux·Windows에서 돌린다.
 # 태그를 push하면 v<버전> 모양이고 Cargo.toml의 버전과 같은지도 본다(틀린 모양도 잡으려고 모든 태그에서 돈다).
 name: ci
 
