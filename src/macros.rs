@@ -23,7 +23,9 @@
 ///
 /// 펼친 것:
 /// - `struct AppMediator { root: Arc<Container>, context: RequestContext }`.
-///   `AppMediator::new(root, context)`는 이 매크로를 부른 모듈 안에서만 부를 수 있다.
+///   `AppMediator::new(root, context)`는 이 매크로를 부른 모듈과 그 하위 모듈에서만 부를 수 있다.
+///   crate 뿌리에서 부르면 모든 모듈이 하위 모듈이라 막히는 곳이 없다. 맥락을 묶는 곳을 한정하려면 조립
+///   모듈을 따로 두고 거기에 선언한다.
 /// - `command`·`query` 줄마다 `impl Dispatch<R> for AppMediator`: 파이프라인 → 처리기. Command는
 ///   파이프라인이 `Ok`로 끝난 뒤 이벤트를 `Publish<E, Ctx>`(컨테이너에 등록한 발행 포트)에 넘긴다.
 ///   `events outbox;`면 넘기지 않고, 모든 Command의 이벤트 타입이 `NoEvents`인지 컴파일 시점에 본다.
@@ -287,7 +289,7 @@ macro_rules! __mediator_emit {
             ];
 
             /// 요청(또는 연결) 하나마다 맥락을 묶어 만든다. `Arc` 복제 하나라 싸다.
-            /// 이 매크로를 부른 모듈 밖에서는 부를 수 없다: 맥락을 묶는 곳을 조립 지점으로 한정한다.
+            /// 이 매크로를 부른 모듈과 그 하위 모듈에서만 부를 수 있다: 맥락을 묶는 곳을 조립 모듈로 한정한다.
             #[allow(dead_code)]
             fn new(root: $crate::__private::Arc<$root>, context: $who) -> Self {
                 Self { root, context }

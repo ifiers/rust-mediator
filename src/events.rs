@@ -33,6 +33,9 @@ impl<T: Send + Sync + 'static> Event for T {}
 pub enum NoEvents {}
 
 /// 이벤트를 일으킨 맥락: 그 요청의 맥락(앱 타입)과 요청 이름.
+///
+/// `Debug`는 앱의 맥락도 그 타입의 `Debug`로 찍는다([`Envelope`]도 같다). 비밀을 담으면 그 타입의
+/// `Debug`에서 가린다.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventCx<Ctx> {
     context: Ctx,
@@ -98,6 +101,9 @@ pub trait On<E: Event, Ctx, Err>: Send + Sync + 'static {
 /// 미디에이터가 파이프라인이 `Ok`로 끝난 뒤 부른다(`events after_commit;` 모드). 아웃박스 모드
 /// 앱은 커밋 단위(액터 등)가 커밋 뒤에 부른다. `await`가 없다: 넘기는 길에 미래값이 버려질 틈을
 /// 두지 않기 위해서다. 구현은 큐에 넣고 바로 돌아온다.
+///
+/// panic하지 않게 구현한다(오염된 잠금도 풀어 쓴다). 이미 커밋된 뒤라, 여기서 panic하면 이벤트가 기록 없이
+/// 사라지고 부른 쪽은 Command가 실패한 줄 안다.
 pub trait Publish<E: Event, Ctx>: Send + Sync {
     /// 이벤트를 순서대로 넘긴다.
     fn publish(&self, events: Vec<Envelope<E, Ctx>>);
@@ -106,7 +112,9 @@ pub trait Publish<E: Event, Ctx>: Send + Sync {
 /// 이벤트 하나를 선언된 처리기 모두에게 차례로 보낸다. [`mediator!`](crate::mediator!)가
 /// `event` 줄마다 컨테이너에 구현을 펼친다. 직접 구현하지 않는다.
 pub trait Fanout<E: Event, Ctx>: Send + Sync {
-    /// 처리기 하나가 실패해도 다음 처리기로 간다(실패는 기록). 실패한 처리기는 결과에 남는다.
+    /// 처리기 하나가 `Err`를 돌려줘도 다음 처리기로 간다(실패는 기록). 실패한 처리기는 결과에 남는다.
+    /// 처리기의 panic은 잡지 않는다: 뒤 처리기가 불리지 않고 기록도 결과도 없다. 배달 작업은 이벤트마다
+    /// task로 나눠 panic이 작업을 멈추지 않게 한다.
     fn fanout<'a>(&'a self, envelope: &'a Envelope<E, Ctx>) -> BoxFuture<'a, Delivery>;
 }
 

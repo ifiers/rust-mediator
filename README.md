@@ -26,7 +26,7 @@ Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리
 
 ```rust
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mediator::{
     BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx, Fanout,
@@ -120,7 +120,11 @@ struct Queue(Mutex<Vec<Envelope<ItemAdded, ()>>>);
 
 impl Publish<ItemAdded, ()> for Queue {
     fn publish(&self, events: Vec<Envelope<ItemAdded, ()>>) {
-        self.0.lock().unwrap().extend(events);
+        // 커밋 뒤라 panic하지 않는다: 오염된 잠금도 풀어 쓴다
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(events);
     }
 }
 
@@ -184,7 +188,7 @@ tea added by cart.add_item
 
 ## 앱이 맡는 것
 
-- **배달**: 발행 포트(`Publish`) 구현과, 큐에서 꺼내 `Fanout::fanout`을 부르는 작업. 이 라이브러리는 런타임을 모르므로 작업을 띄우지 않는다.
+- **배달**: 발행 포트(`Publish`) 구현과, 큐에서 꺼내 `Fanout::fanout`을 부르는 작업. 이 라이브러리는 런타임을 모르므로 작업을 띄우지 않는다. 이벤트마다 task로 나눠 처리기의 panic이 배달 작업을 멈추지 않게 한다. `publish`는 커밋 뒤에 불리므로 panic하지 않게 구현한다.
 - **취소**: 요청의 미래값이 커밋 뒤에 버려지면 이벤트가 발행되지 않는다. 처리기가 답한 뒤였으면 `warn`이 남지만, 처리기가 저장소의 커밋 답을 기다리던 중이었으면 기록도 없다. 클라이언트가 끊길 수 있는 앱은 Command를 따로 띄운 task에서 돌린다.
 - **잃으면 안 되는 이벤트**: 프로세스가 커밋 직후 죽어도 배달해야 하면 `events outbox;` 모드를 쓴다. 이벤트를 커밋과 같은 트랜잭션에 쓰고 `relay_outbox`로 배달한다(최소 한 번). 순번이 커밋 순서와 어긋나면 이벤트를 잃으므로 `Outbox`의 문서에 적힌 조건을 지킨다.
 

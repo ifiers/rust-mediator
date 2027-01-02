@@ -79,7 +79,8 @@ impl<O> Committed<O, crate::NoEvents> {
 /// 요청 하나의 맥락. 미디에이터가 만들어 파이프라인과 처리기에 넘긴다.
 ///
 /// `Ctx`는 앱이 정하는 요청 맥락(`mediator!`의 `context` 줄)이다. 커널은 열어 보지 않는다.
-/// 신원·상관 ID처럼 요청마다 다른 것은 앱이 여기에 담는다.
+/// 신원·상관 ID처럼 요청마다 다른 것은 앱이 여기에 담는다. `Debug`는 이 맥락도 그 타입의 `Debug`로
+/// 찍으므로, 비밀을 담으면 그 타입의 `Debug`에서 가린다.
 #[derive(Clone, Debug)]
 pub struct RequestCx<Ctx> {
     context: Ctx,
