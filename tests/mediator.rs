@@ -819,7 +819,8 @@ mod recovery {
 
     use mediator::{
         Behavior, BoxFuture, Command, CommandResult, Committed, Dispatch, Envelope, EventCx,
-        Fanout, HandleCommand, Next, On, Publish, Request, RequestCx, TracingBehavior,
+        Fanout, HandleCommand, HandleQuery, Next, On, Publish, Query, Request, RequestCx,
+        TracingBehavior,
     };
 
     use super::Capture;
@@ -865,6 +866,25 @@ mod recovery {
             _: &'a RequestCx<()>,
         ) -> BoxFuture<'a, CommandResult<Pay, String>> {
             Box::pin(async { Ok(Committed::new("paid", vec![Paid, Paid])) })
+        }
+    }
+
+    /// 답이 없으면 실패하는 Query.
+    struct Look(Option<&'static str>);
+    impl Request for Look {
+        type Output = &'static str;
+        const NAME: &'static str = "test.look";
+    }
+    impl Query for Look {}
+
+    struct LookHandler;
+    impl HandleQuery<Look, (), String> for LookHandler {
+        fn handle<'a>(
+            &'a self,
+            query: Look,
+            _: &'a RequestCx<()>,
+        ) -> BoxFuture<'a, Result<&'static str, String>> {
+            Box::pin(async move { query.0.ok_or_else(|| "nothing there".to_owned()) })
         }
     }
 
@@ -964,6 +984,7 @@ mod recovery {
             transaction: Transaction,
             commit: Commit,
             pay: PayHandler,
+            look: LookHandler,
             broken: Broken,
             published: Published,
             publish: dyn Publish<Paid, ()>,
@@ -996,6 +1017,14 @@ mod recovery {
         command Pay => PayHandler;
     }
 
+    mediator::mediator! {
+        mediator Desk for Root;
+        context ();
+        error String;
+        pipeline [TracingBehavior];
+        query Look => LookHandler;
+    }
+
     fn root() -> Arc<Root> {
         let published = Arc::new(Published::default());
         Arc::new(Root {
@@ -1004,6 +1033,7 @@ mod recovery {
             transaction: Arc::new(Transaction),
             commit: Arc::new(Commit::default()),
             pay: Arc::new(PayHandler),
+            look: Arc::new(LookHandler),
             broken: Arc::new(Broken),
             published: published.clone(),
             publish: published,
@@ -1044,6 +1074,36 @@ mod recovery {
         assert_eq!(answer, Ok("paid"));
         assert_eq!(published, 2);
         assert_eq!(lines, [SPAN, OK]);
+    }
+
+    #[test]
+    fn a_query_is_recorded_as_a_query() {
+        let look = |found| {
+            let capture = Capture::default();
+            let answer =
+                capture.during(|| pollster::block_on(Desk::new(root(), ()).dispatch(Look(found))));
+            let lines = capture.lines();
+            let lines: Vec<_> = lines.iter().map(|line| hide_elapsed(line)).collect();
+            (answer, lines)
+        };
+        let span = "SPAN INFO mediator::behavior request name=\"test.look\" kind=\"query\" ";
+
+        assert_eq!(
+            look(Some("found")),
+            (Ok("found"), vec![span.to_owned(), OK.to_owned()])
+        );
+        assert_eq!(
+            look(None),
+            (
+                Err("nothing there".to_owned()),
+                vec![
+                    span.to_owned(),
+                    "WARN mediator::behavior message=request failed request=\"test.look\" \
+                     elapsed_us=_ error=nothing there "
+                        .to_owned(),
+                ]
+            )
+        );
     }
 
     #[test]

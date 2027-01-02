@@ -97,6 +97,9 @@ where
 /// panic하면 스팬만 열리고 결과 줄은 없다.
 ///
 /// 실패하면 앱 오류의 `Display`를 그대로 기록한다. 그 문구에 비밀이나 요청에 든 값을 넣지 않는다.
+///
+/// 시간을 [`std::time::Instant`]로 재므로 그것을 지원하지 않는 타깃(`wasm32-unknown-unknown`)에서는 요청마다
+/// panic한다. 거기서는 이 단계를 `pipeline`에 넣지 않는다.
 #[derive(Debug, Default)]
 pub struct TracingBehavior;
 
