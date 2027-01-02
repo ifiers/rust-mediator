@@ -55,10 +55,14 @@ impl<R: Request + Policy> Behavior<R, (), String> for PolicyStage {
     }
 }
 
+mod composition {
+use super::*;
 mediator::container! { pub struct Root { ", stringify!($($fields)*), " } }
 mediator::mediator! { pub mediator App for Root; ", stringify!($($lines)*), " }
+}
+use composition::{App, Root};
 
-fn run(app: &App) { ", $body, " }
+fn run(app: &App, root: Arc<Root>) { ", $body, " }
 fn main() {}
 ```")]
         struct $name;
@@ -150,7 +154,42 @@ case!(
     ""
 );
 case!(
-    /// 한 번만 쓰는 줄을 두 번.
+    /// `mediator!`를 부른 모듈 밖에서 만듦.
+    NewOutsideModule, "compile_fail,E0624",
+    [handler: Handler],
+    [context (); error String;],
+    "let _ = App::new(root, ());"
+);
+case!(
+    /// 같은 이벤트를 두 줄에.
+    SameEventTwice, "compile_fail,E0119",
+    [handler: Handler],
+    [context (); error String; event u32 => []; event u32 => [];],
+    ""
+);
+case!(
+    /// `error` 줄을 두 번.
+    ErrorTwice, "compile_fail",
+    [handler: Handler],
+    [context (); error String; error String;],
+    ""
+);
+case!(
+    /// `events` 줄을 두 번.
+    EventsTwice, "compile_fail",
+    [handler: Handler],
+    [context (); error String; events outbox; events outbox;],
+    ""
+);
+case!(
+    /// `pipeline` 줄을 두 번.
+    PipelineTwice, "compile_fail",
+    [handler: Handler],
+    [context (); error String; pipeline []; pipeline [];],
+    ""
+);
+case!(
+    /// `context` 줄을 두 번.
     ContextTwice, "compile_fail",
     [handler: Handler],
     [context (); context (); error String;],

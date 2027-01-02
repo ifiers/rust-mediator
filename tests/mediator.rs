@@ -496,7 +496,7 @@ mod bank {
         assert!(world.published().is_empty());
         assert!(
             capture.lines().iter().any(|line| line.starts_with("WARN")
-                && line.contains("committed events were not published")
+                && line.contains("events returned by the handler were not published")
                 && line.contains("dropped=1")),
             "{:?}",
             capture.lines()
@@ -523,11 +523,9 @@ mod bank {
         assert!(world.log.lines().contains(&"commit".to_owned()));
         assert!(world.published().is_empty());
         assert!(
-            capture
-                .lines()
-                .iter()
-                .any(|line| line.contains("committed events were not published")
-                    && line.contains("test.deposit")),
+            capture.lines().iter().any(|line| line
+                .contains("events returned by the handler were not published")
+                && line.contains("test.deposit")),
             "{:?}",
             capture.lines()
         );
@@ -934,7 +932,7 @@ mod recovery {
             .join(" ")
     }
 
-    const NOT_PUBLISHED: &str = "WARN mediator::events message=committed events were not published: \
+    const NOT_PUBLISHED: &str = "WARN mediator::events message=events returned by the handler were not published: \
          a pipeline stage failed or the request was dropped request=\"test.pay\" dropped=2 ";
     const OK: &str = "INFO mediator::behavior message=request ok elapsed_us=_ ";
 
@@ -1070,7 +1068,8 @@ mod outbox {
             let result = if std::mem::take(&mut *self.fail_next_mark.lock().expect("flag")) {
                 Err("disk full".to_owned())
             } else {
-                self.state.lock().expect("store").delivered = up_to;
+                let mut state = self.state.lock().expect("store");
+                state.delivered = state.delivered.max(up_to);
                 Ok(())
             };
             Box::pin(async move { result })

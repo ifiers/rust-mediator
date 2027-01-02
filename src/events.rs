@@ -162,7 +162,9 @@ pub trait Outbox<E: Event, Ctx>: Send + Sync {
     /// 새로 나타나지 않아야 한다(나타나면 배달되지 않은 채 표시되어 잃는다).
     fn pending(&self, max: usize) -> PendingRows<'_, E, Ctx, Self::Error>;
 
-    /// 순번 `up_to`까지 배달했다고 표시한다.
+    /// 이 이벤트 타입 `E`의 줄을 순번 `up_to`까지 배달했다고 표시한다. 여러 이벤트 타입이 한 표와 순번을
+    /// 함께 쓰면 다른 타입의 줄은 표시하지 않는다(표시하면 배달되지 않은 채 잃는다). 이미 더 뒤까지
+    /// 표시했으면 그대로 둔다.
     fn mark_delivered(&self, up_to: u64) -> BoxFuture<'_, Result<(), Self::Error>>;
 }
 
@@ -171,7 +173,10 @@ pub trait Outbox<E: Event, Ctx>: Send + Sync {
 /// 처리기 하나라도 실패한 이벤트에서 멈추고, 그 앞까지만 표시한다. 실패한 이벤트부터 다음 부름에서
 /// 다시 간다(이미 받은 처리기도 다시 받으므로 처리기는 멱등하게 쓴다). 늘 실패하는 이벤트는 뒤를 막으니,
 /// 처리기는 다시 해도 안 될 실패(모양이 틀린 이벤트)를 기록하고 `Ok`로 넘긴다.
-/// 배달과 표시 사이에 프로세스가 죽으면 그 묶음은 다음에 다시 배달된다(최소 한 번).
+/// 표시는 묶음 끝에 한 번 한다. 그 전에 프로세스가 죽거나, 처리기가 panic하거나, 이 미래값이 버려지면 그
+/// 묶음은 다음에 처음부터 다시 배달된다(최소 한 번). 늘 panic하는 이벤트가 있으면 같은 묶음의 앞 이벤트도
+/// 부를 때마다 다시 가므로, `max`를 1로 불러 하나씩 표시하거나 panic을 `Err`로 바꾸는 `Fanout`으로 감싼다.
+/// 같은 아웃박스와 이벤트 타입으로는 한 번에 하나만 부른다. 겹쳐 부르면 이벤트가 두 번 가고 순서가 섞인다.
 /// 런타임을 모르므로, 조립 층의 배달 작업이 주기·깨움에 맞춰 부른다.
 pub async fn relay_outbox<E, Ctx, O, F>(
     outbox: &O,
@@ -245,7 +250,7 @@ impl<E> Held<E> {
 }
 
 /// 도는 중인 단계 하나. [`Stage::passed`]를 부르지 않고 버려지면(단계가 `Err`, 미래값이 버려짐, panic)
-/// 잡아 둔 이벤트를 버리고 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
+/// 잡아 둔 이벤트를 버리고 개수를 `warn`으로 남긴다(처리기가 커밋한 이벤트가 소리 없이 사라지지 않게).
 /// 바깥 단계가 그 실패를 `Ok`로 바꿔도 되돌려진 이벤트는 나가지 않는다.
 #[doc(hidden)]
 pub struct Stage<'a, E> {
@@ -270,7 +275,7 @@ impl<E> Drop for Stage<'_, E> {
             tracing::warn!(
                 request = self.held.request,
                 dropped,
-                "committed events were not published: a pipeline stage failed or the request was dropped"
+                "events returned by the handler were not published: a pipeline stage failed or the request was dropped"
             );
         }
     }
