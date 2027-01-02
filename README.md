@@ -194,6 +194,17 @@ tea added by cart.add_item
 
 - [Cargo SemVer 호환 지침](https://doc.rust-lang.org/cargo/reference/semver.html)을 따른다. 1.0 전에는 깨는 변경이 MINOR, 나머지가 PATCH다.
 - 공개된 이름과 시그니처뿐 아니라 `mediator!`의 문법과 기록 줄도 계약으로 본다. `#[doc(hidden)]`인 이름은 `mediator!`가 펼친 코드만 쓰는 것이라 계약이 아니다.
+- 계약인 기록 줄은 아래가 전부다. 기록은 `tracing`으로 남기고, `TracingBehavior`의 줄은 그 단계를 `pipeline`에 넣었을 때만 나온다.
+
+  | target | 수준 | 문구 | 필드 |
+  |---|---|---|---|
+  | `mediator::behavior` | INFO(스팬) | `request` | `name`, `kind` |
+  | `mediator::behavior` | INFO | `request ok` | `elapsed_us` |
+  | `mediator::behavior` | WARN | `request failed` | `elapsed_us`, `error` |
+  | `mediator::events` | WARN | `events returned by the handler were not published: a pipeline stage failed or the request was dropped` | `request`, `dropped` |
+  | `mediator::events` | WARN | `event handler failed` | `handler`, `event`, `cause`, `error` |
+  | `mediator::events` | WARN | `event left pending; the next relay retries it` | `seq`, `cause`, `failed` |
+
 - `rust-version`이나 `[dependencies]`를 바꾸면 새 버전을 낸다. 시험에만 쓰는 의존(`[dev-dependencies]`)은 아니다.
 - 태그는 `v<MAJOR>.<MINOR>.<PATCH>`다. main에 병합한 뒤에만 달고, 단 태그는 옮기거나 지우지 않는다. 틀렸으면 다음 버전을 낸다.
 - 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 적고, 깨는 변경에는 옮기는 법을 적는다.

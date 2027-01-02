@@ -7,6 +7,7 @@
 //! 배달 작업(큐에서 꺼내 `Fanout`을 부르는 task)은 런타임이 필요해 조립 층에 둔다.
 
 use std::any::type_name;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
@@ -35,13 +36,17 @@ pub enum NoEvents {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventCx<Ctx> {
     context: Ctx,
-    cause: &'static str,
+    cause: Cow<'static, str>,
 }
 
 impl<Ctx> EventCx<Ctx> {
-    /// 미디에이터·커밋 단위·시험이 만든다.
-    pub fn new(context: Ctx, cause: &'static str) -> Self {
-        Self { context, cause }
+    /// 미디에이터·커밋 단위·시험이 만든다. `cause`는 [`Request::NAME`](crate::Request::NAME)이거나,
+    /// 아웃박스에 저장했다가 읽은 이름(`String`)이다.
+    pub fn new(context: Ctx, cause: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            context,
+            cause: cause.into(),
+        }
     }
 
     /// 이벤트를 일으킨 요청의 맥락. 이어지는 흐름이 이것을 보고 하위 요청의 맥락을 만든다.
@@ -50,8 +55,8 @@ impl<Ctx> EventCx<Ctx> {
     }
 
     /// 이벤트를 일으킨 요청 이름([`Request::NAME`](crate::Request::NAME)).
-    pub fn cause(&self) -> &'static str {
-        self.cause
+    pub fn cause(&self) -> &str {
+        &self.cause
     }
 }
 
@@ -154,6 +159,28 @@ pub type PendingRows<'a, E, Ctx, Err> = BoxFuture<'a, Result<Vec<OutboxRow<E, Ct
 /// 앞 순번이 나중에 나타나면 안 된다. DB 시퀀스는 커밋 전에 번호를 매기므로, 앞 번호를 받은 트랜잭션이
 /// 뒤 번호보다 늦게 커밋할 수 있다. 구현이 다음 가운데 하나로 막는다: 번호를 매기고 커밋할 때까지 한
 /// 번에 한 트랜잭션만 쓰게 하거나, 아직 끝나지 않은 트랜잭션의 앞 순번이 있으면 그 뒤를 내주지 않는다.
+///
+/// 요청 이름([`EventCx::cause`])은 글자로 저장하고, 읽은 `String`을 그대로 [`EventCx::new`]에 넘긴다:
+///
+/// ```
+/// use mediator::{Envelope, EventCx, OutboxRow};
+///
+/// struct Opened(u32);
+///
+/// /// 아웃박스 표에서 읽은 한 행.
+/// struct Row {
+///     seq: u64,
+///     account: u32,
+///     cause: String,
+/// }
+///
+/// fn restore(row: Row) -> OutboxRow<Opened, ()> {
+///     (row.seq, Envelope::new(Opened(row.account), EventCx::new((), row.cause)))
+/// }
+///
+/// let (seq, envelope) = restore(Row { seq: 1, account: 7, cause: "acct.open".into() });
+/// assert_eq!((seq, envelope.event.0, envelope.cx.cause()), (1, 7, "acct.open"));
+/// ```
 pub trait Outbox<E: Event, Ctx>: Send + Sync {
     /// 저장소 오류.
     type Error: fmt::Display + Send;
@@ -175,7 +202,7 @@ pub trait Outbox<E: Event, Ctx>: Send + Sync {
 /// 처리기는 다시 해도 안 될 실패(모양이 틀린 이벤트)를 기록하고 `Ok`로 넘긴다.
 /// 표시는 묶음 끝에 한 번 한다. 그 전에 프로세스가 죽거나, 처리기가 panic하거나, 이 미래값이 버려지면 그
 /// 묶음은 다음에 처음부터 다시 배달된다(최소 한 번). 늘 panic하는 이벤트가 있으면 같은 묶음의 앞 이벤트도
-/// 부를 때마다 다시 가므로, `max`를 1로 불러 하나씩 표시하거나 panic을 `Err`로 바꾸는 `Fanout`으로 감싼다.
+/// 부를 때마다 다시 가므로, `max`를 1로 불러 하나씩 표시하거나 그 처리기 안에서 panic을 `Err`로 바꾼다.
 /// 같은 아웃박스와 이벤트 타입으로는 한 번에 하나만 부른다. 겹쳐 부르면 이벤트가 두 번 가고 순서가 섞인다.
 /// 런타임을 모르므로, 조립 층의 배달 작업이 주기·깨움에 맞춰 부른다.
 pub async fn relay_outbox<E, Ctx, O, F>(

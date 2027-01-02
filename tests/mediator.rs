@@ -23,7 +23,7 @@ impl Log {
     }
 }
 
-/// `tracing` 기록을 모으는 아주 작은 구독자(경고가 남는지 보려고).
+/// `tracing` 기록을 모으는 아주 작은 구독자. 스팬이 열리는 것도 `SPAN`을 붙여 적는다.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<String>>>);
 
@@ -45,7 +45,16 @@ impl tracing::Subscriber for Capture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let meta = span.metadata();
+        let mut fields = Fields(format!(
+            "SPAN {} {} {} ",
+            meta.level(),
+            meta.target(),
+            meta.name()
+        ));
+        span.record(&mut fields);
+        self.0.lock().expect("capture lock").push(fields.0);
         tracing::span::Id::from_u64(1)
     }
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
@@ -934,6 +943,7 @@ mod recovery {
 
     const NOT_PUBLISHED: &str = "WARN mediator::events message=events returned by the handler were not published: \
          a pipeline stage failed or the request was dropped request=\"test.pay\" dropped=2 ";
+    const SPAN: &str = "SPAN INFO mediator::behavior request name=\"test.pay\" kind=\"command\" ";
     const OK: &str = "INFO mediator::behavior message=request ok elapsed_us=_ ";
 
     #[test]
@@ -942,7 +952,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("paid"));
         assert_eq!(published, 2);
-        assert_eq!(lines, [OK]);
+        assert_eq!(lines, [SPAN, OK]);
     }
 
     #[test]
@@ -954,6 +964,7 @@ mod recovery {
         assert_eq!(
             lines,
             [
+                SPAN,
                 NOT_PUBLISHED,
                 "WARN mediator::behavior message=request failed elapsed_us=_ error=rolled back ",
             ]
@@ -966,7 +977,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
     }
 
     #[test]
@@ -975,7 +986,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
     }
 
     #[test]
