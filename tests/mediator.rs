@@ -1035,20 +1035,36 @@ mod outbox {
         state: Mutex<StoreState>,
         pub fail_next_mark: Mutex<bool>,
     }
+    /// DB의 아웃박스 행처럼 글자와 숫자만 담는다. 요청 이름은 `String`으로 돌아온다.
+    struct Row {
+        seq: u64,
+        account: u32,
+        cause: String,
+    }
+    impl Row {
+        fn restore(&self) -> OutboxRow<Opened, Cx> {
+            let cx = EventCx::new((), self.cause.clone());
+            (self.seq, Envelope::new(Opened(self.account), cx))
+        }
+    }
     #[derive(Default)]
     struct StoreState {
         accounts: Vec<u32>,
-        outbox: Vec<OutboxRow<Opened, Cx>>,
+        outbox: Vec<Row>,
         delivered: u64,
         next_seq: u64,
     }
     impl Store {
-        fn commit(&self, id: u32, cx: EventCx<Cx>) {
+        fn commit(&self, id: u32, cx: &EventCx<Cx>) {
             let mut state = self.state.lock().expect("store");
             state.accounts.push(id);
             state.next_seq += 1;
             let seq = state.next_seq;
-            state.outbox.push((seq, Envelope::new(Opened(id), cx)));
+            state.outbox.push(Row {
+                seq,
+                account: id,
+                cause: cx.cause().to_owned(),
+            });
         }
     }
     impl Outbox<Opened, Cx> for Store {
@@ -1058,9 +1074,9 @@ mod outbox {
             let pending = state
                 .outbox
                 .iter()
-                .filter(|(seq, _)| *seq > state.delivered)
+                .filter(|row| row.seq > state.delivered)
                 .take(max)
-                .cloned()
+                .map(Row::restore)
                 .collect();
             Box::pin(async move { Ok(pending) })
         }
@@ -1086,7 +1102,7 @@ mod outbox {
             cx: &'a RequestCx<Cx>,
         ) -> BoxFuture<'a, CommandResult<Open, String>> {
             Box::pin(async move {
-                self.store.commit(command.id, cx.event_cx());
+                self.store.commit(command.id, &cx.event_cx());
                 Ok(Committed::done(()))
             })
         }
