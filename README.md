@@ -193,12 +193,12 @@ tea added by cart.add_item
 ## 버전 규칙
 
 - [Cargo SemVer 호환 지침](https://doc.rust-lang.org/cargo/reference/semver.html)을 따른다. 1.0 전에는 깨는 변경이 MINOR, 나머지가 PATCH다.
-- 공개된 이름과 시그니처뿐 아니라 `mediator!`의 문법과 기록 줄도 계약으로 본다.
+- 공개된 이름과 시그니처뿐 아니라 `mediator!`의 문법과 기록 줄도 계약으로 본다. `#[doc(hidden)]`인 이름은 `mediator!`가 펼친 코드만 쓰는 것이라 계약이 아니다.
 - `rust-version`이나 `[dependencies]`를 바꾸면 새 버전을 낸다. 시험에만 쓰는 의존(`[dev-dependencies]`)은 아니다.
 - 태그는 `v<MAJOR>.<MINOR>.<PATCH>`다. main에 병합한 뒤에만 달고, 단 태그는 옮기거나 지우지 않는다. 틀렸으면 다음 버전을 낸다.
 - 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 적고, 깨는 변경에는 옮기는 법을 적는다.
 
-내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) CHANGELOG를 쓴 PR을 병합 → main에서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 태그를 달고 push.
+내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) CHANGELOG를 쓴 PR을 병합 → 로컬 main에서 `git pull --ff-only`로 병합 커밋을 받음(검사는 태그와 버전만 비교하므로 뒤처진 main에서도 통과한다) → 거기서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 커밋에 태그를 달고 push.
 
 ## 개발
 
@@ -211,7 +211,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
 pwsh scripts/check.ps1
 ```
 
-버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
+버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`(문서 시험과 이 README의 예 포함) → 문서 시험 한 번 더(컴파일 실패의 오류 코드 비교)를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
 
 ## 라이선스
 

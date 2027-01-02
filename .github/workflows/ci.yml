@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# PR은 새 push가 앞 실행을 취소한다. main과 태그는 실행마다 그룹을 따로 둔다:
+# 한 그룹이면 잇따른 push에서 기다리던 실행이 취소된다.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
