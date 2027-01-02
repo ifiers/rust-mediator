@@ -1078,7 +1078,7 @@ mod recovery {
             lines,
             [
                 SPAN,
-                "WARN mediator::behavior message=request failed elapsed_us=_ error=rolled back ",
+                "WARN mediator::behavior message=request failed request=\"test.pay\" elapsed_us=_ error=rolled back ",
                 NOT_PUBLISHED,
             ]
         );

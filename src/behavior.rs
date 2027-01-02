@@ -112,7 +112,8 @@ where
         cx: &'a RequestCx<Ctx>,
         next: Next<'a, R, E>,
     ) -> BoxFuture<'a, Result<R::Output, E>> {
-        let span = tracing::info_span!("request", name = cx.name(), kind = cx.kind().as_str(),);
+        let name = cx.name();
+        let span = tracing::info_span!("request", name, kind = cx.kind().as_str());
         Box::pin(
             async move {
                 let started = Instant::now();
@@ -120,7 +121,10 @@ where
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 match &result {
                     Ok(_) => tracing::info!(elapsed_us, "request ok"),
-                    Err(error) => tracing::warn!(elapsed_us, %error, "request failed"),
+                    // `warn` 이상만 켠 앱에서는 스팬이 꺼지므로 요청 이름을 줄에도 싣는다.
+                    Err(error) => {
+                        tracing::warn!(request = name, elapsed_us, %error, "request failed");
+                    }
                 }
                 result
             }

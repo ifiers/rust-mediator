@@ -204,7 +204,7 @@ tea added by cart.add_item
   |---|---|---|---|
   | `mediator::behavior` | INFO(스팬) | `request` | `name`, `kind` |
   | `mediator::behavior` | INFO | `request ok` | `elapsed_us` |
-  | `mediator::behavior` | WARN | `request failed` | `elapsed_us`, `error` |
+  | `mediator::behavior` | WARN | `request failed` | `request`, `elapsed_us`, `error` |
   | `mediator::events` | WARN | `events returned by the handler were not published: a pipeline stage failed or the request was dropped` | `request`, `dropped` |
   | `mediator::events` | WARN | `event handler failed` | `handler`, `event`, `cause`, `error` |
   | `mediator::events` | WARN | `event left pending; the next relay retries it` | `seq`, `cause`, `failed` |
@@ -213,7 +213,7 @@ tea added by cart.add_item
 - 태그는 `v<MAJOR>.<MINOR>.<PATCH>`다. main에 병합한 뒤에만 달고, 단 태그는 옮기거나 지우지 않는다. 틀렸으면 다음 버전을 낸다.
 - 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 적고, 깨는 변경에는 옮기는 법을 적는다.
 
-내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) CHANGELOG를 쓴 PR을 병합 → 로컬 main에서 `git pull --ff-only`로 병합 커밋을 받음(검사는 태그와 버전만 비교하므로 뒤처진 main에서도 통과한다) → 거기서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 커밋에 태그를 달고 push.
+내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) "설치"의 예에 적힌 태그를 새 버전으로 바꾸고 CHANGELOG를 쓴 PR을 병합 → 로컬 main에서 `git pull --ff-only`로 병합 커밋을 받음(검사는 태그와 버전만 비교하므로 뒤처진 main에서도 통과한다) → 거기서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 커밋에 태그를 달고 push.
 
 ## 개발
 
