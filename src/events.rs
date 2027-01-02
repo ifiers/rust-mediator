@@ -9,6 +9,7 @@
 use std::any::type_name;
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::BoxFuture;
@@ -250,11 +251,15 @@ where
 
 /// 처리기가 돌려준 이벤트를 파이프라인이 끝날 때까지 잡아 두는 자리. 미디에이터 매크로만 쓴다.
 ///
-/// 단계마다 [`Held::stage`]로 지켜보다가 하나라도 `Ok`로 끝나지 못하면 잡아 둔 이벤트를 버린다.
+/// 시작한 단계가 모두 `Ok`로 끝났을 때만 내준다. 통과한 것을 세므로, 단계가 `Err`든, 버려졌든, 흘렸든
+/// (`mem::forget`), panic했든 바깥 단계가 그것을 `Ok`로 바꿔 답해도 내주지 않는다. 내주지 못한 이벤트는
+/// 이 값이 버려질 때 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
 #[doc(hidden)]
 pub struct Held<E> {
     request: &'static str,
     events: Mutex<Vec<E>>,
+    /// 시작했고 아직 `Ok`로 끝나지 않은 단계 수.
+    unfinished: AtomicUsize,
 }
 
 impl<E> Held<E> {
@@ -263,6 +268,7 @@ impl<E> Held<E> {
         Self {
             request,
             events: Mutex::new(Vec::new()),
+            unfinished: AtomicUsize::new(0),
         }
     }
 
@@ -271,47 +277,38 @@ impl<E> Held<E> {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = events;
     }
 
+    /// 단계 하나를 부르기 전에 부른다.
     #[doc(hidden)]
-    pub fn take(&self) -> Vec<E> {
+    pub fn stage_started(&self) {
+        self.unfinished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 단계 하나가 `Ok`로 끝난 뒤에 부른다.
+    #[doc(hidden)]
+    pub fn stage_passed(&self) {
+        self.unfinished.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// 파이프라인이 `Ok`로 끝난 뒤 발행할 이벤트. 끝나지 못한 단계가 있으면 비어 있다.
+    #[doc(hidden)]
+    pub fn publishable(&self) -> Vec<E> {
+        if self.unfinished.load(Ordering::SeqCst) > 0 {
+            return Vec::new();
+        }
         std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
     }
-
-    /// 단계 하나를 부르기 전에 만든다.
-    #[doc(hidden)]
-    pub fn stage(&self) -> Stage<'_, E> {
-        Stage {
-            held: self,
-            passed: false,
-        }
-    }
 }
 
-/// 도는 중인 단계 하나. [`Stage::passed`]를 부르지 않고 버려지면(단계가 `Err`, 미래값이 버려짐, panic)
-/// 잡아 둔 이벤트를 버리고 개수를 `warn`으로 남긴다(커밋된 이벤트가 소리 없이 사라지지 않게).
-/// 바깥 단계가 그 실패를 `Ok`로 바꿔도 되돌려진 이벤트는 나가지 않는다.
-#[doc(hidden)]
-pub struct Stage<'a, E> {
-    held: &'a Held<E>,
-    passed: bool,
-}
-
-impl<E> Stage<'_, E> {
-    #[doc(hidden)]
-    pub fn passed(mut self) {
-        self.passed = true;
-    }
-}
-
-impl<E> Drop for Stage<'_, E> {
+impl<E> Drop for Held<E> {
     fn drop(&mut self) {
-        if self.passed {
-            return;
-        }
-        let dropped = self.held.take().len();
-        if dropped > 0 {
+        let events = self
+            .events
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !events.is_empty() {
             tracing::warn!(
-                request = self.held.request,
-                dropped,
+                request = self.request,
+                dropped = events.len(),
                 "events returned by the handler were not published: a pipeline stage failed or the request was dropped"
             );
         }

@@ -444,9 +444,16 @@ macro_rules! __mediator_command {
                     let output = $crate::__pipeline!(
                         root, cx, held, request, last, $command, $who, $err, $pipeline
                     )?;
-                    // 모든 단계가 Ok로 끝났다. 여기서부터 await가 없다: 넘기는 길에
+                    // 가장 바깥 단계가 Ok로 끝났다. 여기서부터 await가 없다: 넘기는 길에
                     // 미래값이 버려질 틈이 없다.
-                    $crate::__mediator_publish!($mode, root, $who, $command, held.take(), cx);
+                    $crate::__mediator_publish!(
+                        $mode,
+                        root,
+                        $who,
+                        $command,
+                        held.publishable(),
+                        cx
+                    );
                     ::core::result::Result::Ok(output)
                 })
             }
@@ -491,7 +498,7 @@ macro_rules! __mediator_publish {
 
 /// 파이프라인 단계를 바깥부터 감고 끝까지 `await`한 값(답)이 되는 식. `async` 블록 안에서만 쓴다.
 ///
-/// - 단계가 `Ok`로 끝나지 못하면 `held`에 잡아 둔 이벤트를 버린다.
+/// - 단계의 시작과 통과를 `held`에 알린다. 통과하지 못한 단계가 있으면 이벤트가 나가지 않는다.
 /// - 단계 목록을 `[..]` 토큰 하나로 받는다(요청 반복 안에서 단계 반복을 펼칠 수 없어서).
 /// - 단계를 꺼내고, `next`를 만들고, `await`하는 것을 한 블록에 둔다. [`Next`](crate::Next)는 수명에
 ///   불변이라, 블록 밖에서 만든 `next`는 블록 안에서 빌린 단계와 수명을 맞출 수 없다.
@@ -517,12 +524,12 @@ macro_rules! __pipeline {
             });
             fut
         });
-        let stage = $held.stage();
+        $held.stage_started();
         let result =
             <$first as $crate::Behavior<$req, $who, $err>>::around(&*behavior, $request, $cx, next)
                 .await;
         if result.is_ok() {
-            stage.passed();
+            $held.stage_passed();
         }
         result
     }};

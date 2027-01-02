@@ -1034,8 +1034,8 @@ mod recovery {
             lines,
             [
                 SPAN,
-                NOT_PUBLISHED,
                 "WARN mediator::behavior message=request failed elapsed_us=_ error=rolled back ",
+                NOT_PUBLISHED,
             ]
         );
     }
@@ -1046,7 +1046,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
     }
 
     #[test]
@@ -1055,7 +1055,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
     }
 
     #[test]
@@ -1064,7 +1064,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
     }
 
     #[test]
@@ -1073,7 +1073,7 @@ mod recovery {
 
         assert_eq!(answer, Ok("fallback"));
         assert_eq!(published, 0);
-        assert_eq!(lines, [SPAN, NOT_PUBLISHED, OK]);
+        assert_eq!(lines, [SPAN, OK, NOT_PUBLISHED]);
     }
 
     #[test]

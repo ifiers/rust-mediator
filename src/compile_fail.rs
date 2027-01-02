@@ -44,6 +44,12 @@ impl HandleQuery<Count, (), String> for Handler {
     }
 }
 
+impl mediator::On<u32, (), String> for Handler {
+    fn on<'a>(&'a self, _: &'a u32, _: &'a mediator::EventCx<()>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 // 권한을 적은 요청만 받는 단계. Count는 적지 않았다.
 pub trait Policy {}
 impl Policy for Add {}
@@ -160,6 +166,62 @@ case!(
     [handler: Handler],
     [context (); error String;],
     "let _ = App::new(root, ());"
+);
+case!(
+    /// 같은 Command를 두 줄에.
+    SameCommandTwice, "compile_fail,E0119",
+    [handler: Handler, numbers: dyn Publish<u32, ()>],
+    [context (); error String; command Add => Handler; command Add => Handler;],
+    ""
+);
+case!(
+    /// 컨테이너와 맥락이 같은 두 미디에이터에 같은 이벤트.
+    SameEventInTwoMediators, "compile_fail,E0119",
+    [handler: Handler],
+    [context (); error String; event u32 => [];],
+    "mediator::mediator! { mediator Other for Root; context (); error String; event u32 => []; }"
+);
+case!(
+    /// 펼친 `Clone`과 겹치는 `derive`.
+    DeriveClone, "compile_fail,E0119",
+    [handler: Handler],
+    [context (); error String;],
+    "mediator::mediator! { #[derive(Clone)] mediator Other for Root; context (); error String; }"
+);
+case!(
+    /// `event` 줄이 없는 이벤트를 배달.
+    UndeclaredEvent, "compile_fail,E0277",
+    [handler: Handler],
+    [context (); error String;],
+    "fn deliver<F: mediator::Fanout<u32, ()>>(_: &F) {} deliver(&*root);"
+);
+case!(
+    /// 이벤트 처리기를 컨테이너에 등록하지 않음.
+    UnregisteredEventHandler, "compile_fail,E0277",
+    [policy: PolicyStage],
+    [context (); error String; event u32 => [Handler];],
+    ""
+);
+case!(
+    /// 이벤트 처리기가 그 이벤트를 처리하지 않음.
+    WrongEventHandler, "compile_fail,E0277",
+    [handler: Handler],
+    [context (); error String; event u8 => [Handler];],
+    ""
+);
+case!(
+    /// 이벤트가 없는 Command의 발행 포트를 등록하지 않음(기본 모드).
+    UnregisteredNoEventsPublish, "compile_fail,E0277",
+    [handler: Handler],
+    [context (); error String; command Reset => Handler;],
+    ""
+);
+case!(
+    /// 처리기가 미디에이터의 맥락 타입을 쓰지 않음.
+    WrongContextType, "compile_fail,E0277",
+    [handler: Handler],
+    [context u8; error String; query Count => Handler;],
+    ""
 );
 case!(
     /// 같은 이벤트를 두 줄에.
