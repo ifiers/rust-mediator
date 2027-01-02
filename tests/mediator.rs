@@ -371,6 +371,7 @@ mod bank {
         pub mediator Bank for Root;
         event Deposited => [FirstListener, FailingListener, SecondListener];
         context Caller;
+        events after_commit;
         pipeline [Outer, PolicyBehavior, ValidateBehavior, Inner];
         query Balance => BalanceHandler;
         command Deposit => DepositHandler;
@@ -595,6 +596,14 @@ mod bank {
             ["outer in", "inner in", "query", "inner out", "outer out"]
         );
         assert!(world.published().is_empty());
+    }
+
+    #[test]
+    fn a_clone_keeps_the_context_and_debug_hides_it() {
+        let bank = World::new().bank(Caller::System);
+
+        assert_eq!(bank.clone().context(), &Caller::System);
+        assert_eq!(format!("{bank:?}"), "Bank { .. }");
     }
 
     #[test]

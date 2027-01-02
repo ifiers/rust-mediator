@@ -123,6 +123,7 @@ mod composition {
         error String;
         events outbox;
         command Reset => Handler;
+        query Count => Handler;
     }
 
     impl Root {
@@ -160,6 +161,7 @@ fn mediator_works_in_a_no_std_crate_without_the_prelude() {
     assert_eq!(pollster::block_on(after_commit.dispatch(Reset)), Ok(()));
     assert_eq!(pollster::block_on(after_commit.dispatch(Count)), Ok(7));
     assert_eq!(pollster::block_on(by_outbox.dispatch(Reset)), Ok(()));
+    assert_eq!(pollster::block_on(by_outbox.dispatch(Count)), Ok(7));
 
     let envelope = Envelope::new(Added, EventCx::new((), "test.add"));
     let delivery = pollster::block_on(root.fanout(&envelope));

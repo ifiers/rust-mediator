@@ -44,9 +44,10 @@ pub trait Command: Request {
 /// 읽기만 하는 요청. 처리기는 정확히 하나이고 상태를 바꾸지 않는다.
 pub trait Query: Request {}
 
-/// Command 처리기가 커밋을 마친 뒤 돌려주는 값: 답과, 발행할 도메인 이벤트.
+/// Command 처리기가 저장을 마친 뒤 돌려주는 값: 답과, 발행할 도메인 이벤트.
 ///
-/// 처리기는 이벤트를 직접 발행하지 않는다. 저장(커밋)이 성공한 뒤에만 이 값을 만들어 돌려주고,
+/// 처리기는 이벤트를 직접 발행하지 않는다. 저장이 성공한 뒤에만 이 값을 만들어 돌려주고(커밋까지 하거나,
+/// 커밋을 쥔 [트랜잭션 단계](crate::Behavior)에 맡긴다),
 /// 미디에이터가 파이프라인이 `Ok`로 끝난 뒤에 발행 포트로 넘긴다(ADR 0002 결정 4).
 #[derive(Debug)]
 pub struct Committed<O, E> {
@@ -55,7 +56,7 @@ pub struct Committed<O, E> {
 }
 
 impl<O, E> Committed<O, E> {
-    /// 커밋이 끝난 뒤에 만든다.
+    /// 저장이 성공한 뒤에 만든다.
     pub fn new(output: O, events: Vec<E>) -> Self {
         Self { output, events }
     }
@@ -122,13 +123,14 @@ impl<Ctx> RequestCx<Ctx> {
     }
 }
 
-/// Command 처리기가 돌려주는 값: 커밋한 뒤의 답과 이벤트, 또는 오류.
+/// Command 처리기가 돌려주는 값: 저장한 뒤의 답과 이벤트, 또는 오류.
 pub type CommandResult<C, E> = Result<Committed<<C as Request>::Output, <C as Command>::Event>, E>;
 
 /// Command 처리기. `Ctx`·`E`는 앱의 요청 맥락·오류 타입. 컨텍스트 크레이트의 처리기는 보통 둘 다
 /// 제네릭으로 두고(`impl<Ctx, E: From<자기 오류>> HandleCommand<C, Ctx, E> for ..`) 앱을 모른다.
 pub trait HandleCommand<C: Command, Ctx, E>: Send + Sync + 'static {
-    /// 애그리거트를 불러 바꾸고 저장(커밋)한 뒤 [`Committed`]를 돌려준다.
+    /// 애그리거트를 불러 바꾸고 저장한 뒤 [`Committed`]를 돌려준다. 커밋은 처리기가 하거나 트랜잭션 단계가
+    /// 한다.
     fn handle<'a>(
         &'a self,
         command: C,

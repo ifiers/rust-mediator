@@ -410,7 +410,7 @@ macro_rules! __mediator_command {
                     );
                     let cx = &cx;
                     let root: &$root = &self.root;
-                    // 처리기가 커밋하고 돌려준 이벤트를 파이프라인이 끝날 때까지 여기 잡아 둔다.
+                    // 처리기가 돌려준 이벤트를 파이프라인이 끝날 때까지 여기 잡아 둔다.
                     let held = $crate::__private::Held::<<$command as $crate::Command>::Event>::new(
                         <$command as $crate::Request>::NAME,
                     );
